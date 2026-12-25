@@ -725,7 +725,7 @@ fn scan_chat(ctx: &Context, bases: &[PathBuf], progress: &Progress) -> Vec<Item>
         "chat-cache",
         Group::Chat,
         "微信缓存",
-        "微信自己存放临时数据的文件夹。不含聊天记录和收到的文件。",
+        "微信自己存放临时数据的文件夹，不含聊天记录和收到的文件。清理后旧图片的预览可能要重新加载。",
         Way::Trash,
     );
     for base in chat::caches(bases) {

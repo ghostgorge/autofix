@@ -106,7 +106,7 @@ pub fn judge(path: &Path, env: &Environment) -> Advice {
         return advice(
             Verdict::Fixed,
             format!("已安装的软件“{}”，系统记录了它的位置", r.name),
-            "想换位置：先在“设置 → 应用”里卸载，再重新安装到新的磁盘。",
+            "想换位置：先卸载，再重新安装到新的磁盘。",
         );
     }
     if env.install_dirs.iter().any(|d| is_within(path, d)) {
@@ -299,7 +299,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
             None => Advice {
                 verdict: Verdict::Fixed,
                 reason: format!("已安装的软件“{}”", r.name),
-                tip: "想换位置：先在“设置 → 应用”里卸载，再重新安装到新的磁盘。".into(),
+                tip: "想换位置：先卸载，再重新安装到新的磁盘。".into(),
             },
         };
         let detail = [r.version.as_str(), r.publisher.as_str()]
