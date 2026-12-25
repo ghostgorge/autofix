@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Exe = (Resolve-Path $Exe).Path
 
-$log = Join-Path $env:LOCALAPPDATA "autofix\crash.log"
+$log = Join-Path $env:APPDATA "autofix\crash.log"
 Remove-Item $log -ErrorAction SilentlyContinue
 Start-Process $Exe
 

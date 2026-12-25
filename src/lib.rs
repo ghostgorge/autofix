@@ -2,13 +2,17 @@
 
 pub mod category;
 pub mod chat;
+pub mod clean;
 pub mod config;
+pub mod content;
 pub mod dedup;
 pub mod engine;
 pub mod index;
+pub mod launch;
 pub mod naming;
 pub mod ntfs;
 pub mod organize;
+pub mod overview;
 pub mod platform;
 pub mod query;
 pub mod scan;

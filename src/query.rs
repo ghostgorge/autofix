@@ -4,7 +4,7 @@
 //! 双引号内的空格按原样匹配，`*` `?` 为通配符。支持的前缀见 [`HELP`]。
 
 use crate::category::{Category, extension};
-use crate::index::{Entry, Id, Index, flag, fold};
+use crate::index::{Entry, Id, Index, NewEntry, flag, fold};
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use memchr::memmem::Finder;
 use regex::bytes::{Regex, RegexBuilder};
@@ -93,6 +93,22 @@ impl Query {
     /// `scratch` 用来拼接路径，由调用方复用以避免反复分配。
     pub fn matches(&self, ix: &Index, id: Id, e: &Entry, scratch: &mut Vec<u8>) -> bool {
         self.root.matches(ix, id, e, scratch)
+    }
+
+    /// 假如 `folder` 里的这个文件叫 `name`，是否匹配。
+    pub fn matches_as(&self, folder: &str, name: &str, size: u64, mtime: u32) -> bool {
+        let mut ix = Index::new();
+        let root = ix.add_root(folder);
+        let id = ix.add_children(
+            root,
+            &[NewEntry {
+                name: name.to_owned(),
+                size,
+                mtime,
+                flags: 0,
+            }],
+        );
+        self.matches(&ix, id, ix.get(id), &mut Vec::new())
     }
 }
 

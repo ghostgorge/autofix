@@ -1,7 +1,7 @@
 // 发布版不显示控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use autofix::{config, platform, ui::App};
+use autofix::{config, launch::Launch, platform, ui::App};
 use eframe::{NativeOptions, Renderer, egui};
 
 const TITLE: &str = "autofix 文件搜索与整理";
@@ -21,11 +21,12 @@ fn options(renderer: Renderer) -> NativeOptions {
     }
 }
 
-fn run(renderer: Renderer) -> eframe::Result {
+fn run(renderer: Renderer, launch: &Launch) -> eframe::Result {
+    let launch = launch.clone();
     eframe::run_native(
         "autofix",
         options(renderer),
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(App::new(cc, launch)))),
     )
 }
 
@@ -42,24 +43,45 @@ fn log_panics() {
     }));
 }
 
+/// 按设置取得管理员权限。返回 true 表示已经由新的进程接手。
+#[cfg(windows)]
+fn elevate(launch: &Launch) -> bool {
+    // 重启过一次还没有权限，说明用户拒绝了或系统不允许，就用普通权限继续。
+    if launch.elevated || launch.directx || platform::is_elevated() || !platform::can_elevate() {
+        return false;
+    }
+    let next = Launch {
+        elevated: true,
+        ..launch.clone()
+    };
+    config::Config::load().elevate && platform::restart_elevated(&next.command_line())
+}
+
 #[cfg(windows)]
 fn main() {
     platform::prepare_process();
     log_panics();
+    let launch = Launch::parse(std::env::args().skip(1));
+    if elevate(&launch) {
+        return;
+    }
     // 远程桌面、虚拟机或缺少显卡驱动时没有可用的 OpenGL，换成 DirectX 重新启动一次。
     // 窗口系统在一个进程里只能初始化一次，所以需要新开进程。
-    const FALLBACK: &str = "--directx";
-    let error = if std::env::args().any(|a| a == FALLBACK) {
-        match run(Renderer::Wgpu) {
+    let error = if launch.directx {
+        match run(Renderer::Wgpu, &launch) {
             Ok(()) => return,
             Err(e) => e.to_string(),
         }
     } else {
-        let Err(first) = run(Renderer::Glow) else {
+        let Err(first) = run(Renderer::Glow, &launch) else {
             return;
         };
+        let next = Launch {
+            directx: true,
+            ..launch
+        };
         let again = std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg(FALLBACK).spawn());
+            .and_then(|exe| std::process::Command::new(exe).args(next.args()).spawn());
         if again.is_ok() {
             return;
         }
@@ -76,5 +98,5 @@ fn main() {
 fn main() -> eframe::Result {
     platform::prepare_process();
     log_panics();
-    run(Renderer::Glow)
+    run(Renderer::Glow, &Launch::parse(std::env::args().skip(1)))
 }

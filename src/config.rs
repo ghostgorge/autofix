@@ -24,6 +24,12 @@ pub struct Config {
     pub rules: Vec<Rule>,
     /// 整理页上次使用的选项。
     pub organize: Preferences,
+    /// 清理时始终保留的文件和文件夹。
+    pub keep: Vec<PathBuf>,
+    /// 启动时自动取得管理员权限。
+    pub elevate: bool,
+    /// 在资源管理器的右键菜单里显示。
+    pub context_menu: bool,
 }
 
 impl Default for Config {
@@ -33,6 +39,9 @@ impl Default for Config {
             theme: Theme::System,
             rules: organize::default_rules(),
             organize: Preferences::default(),
+            keep: Vec::new(),
+            elevate: true,
+            context_menu: false,
         }
     }
 }
@@ -47,6 +56,8 @@ pub struct Preferences {
     pub dedup: bool,
     pub software: bool,
     pub icons: bool,
+    /// 看不出内容的文件读取标题和拍摄时间来判断。
+    pub content: bool,
 }
 
 impl Default for Preferences {
@@ -58,6 +69,7 @@ impl Default for Preferences {
             dedup: true,
             software: true,
             icons: true,
+            content: true,
         }
     }
 }

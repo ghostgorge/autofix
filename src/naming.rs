@@ -200,6 +200,24 @@ pub fn is_random(stem: &str) -> bool {
         && digits >= 4
 }
 
+re!(
+    PLACEHOLDER,
+    r"(?ix)^(?:新建|无标题|未命名|未标题|工作簿|演示文稿|文档|文件|扫描(?:件|文稿)?|附件|下载
+        |scan|doc|document|untitled|book|presentation|file|download|image|img)
+      [\s_\-\d()（）]*(?:microsoft\s*(?:word|excel|powerpoint)?)?\s*
+      (?:文本文档|文档|工作表|演示文稿|幻灯片)?[\s_\-\d()（）]*$"
+);
+
+/// 名字看不出文件内容：随机名、纯编号、“新建文档”“扫描件1”之类。
+pub fn is_vague(stem: &str) -> bool {
+    let digits = stem.bytes().filter(u8::is_ascii_digit).count();
+    let letters = stem.chars().filter(|c| c.is_alphabetic()).count();
+    topic(stem).is_none()
+        || PLACEHOLDER.is_match(stem.trim())
+        // 电子发票等由系统导出的文件：dzfp_24312000000012345678。
+        || (stem.is_ascii() && digits >= 12 && letters <= 8)
+}
+
 fn embedded_time(stem: &str) -> Option<FileDate> {
     if let Some(c) = EPOCH_NAME.captures(&stem.to_ascii_lowercase()) {
         let ms: i64 = c[1].parse().ok()?;
@@ -379,6 +397,30 @@ mod tests {
 
     fn clean(s: &str) -> String {
         clean_stem(s, Category::Video, Some(D))
+    }
+
+    #[test]
+    fn vague_names() {
+        for s in [
+            "新建 Microsoft Word 文档 (2)",
+            "新建文本文档",
+            "扫描件1",
+            "document(3)",
+            "dzfp_24312000000012345678_20240506",
+            "5f4dcc3b5aa765d61d8327deb882cf99",
+            "20240506",
+        ] {
+            assert!(is_vague(s), "{s}");
+        }
+        for s in [
+            "采购合同",
+            "文档管理办法",
+            "document review",
+            "下载说明",
+            "项目2024-05",
+        ] {
+            assert!(!is_vague(s), "{s}");
+        }
     }
 
     #[test]

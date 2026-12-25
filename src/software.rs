@@ -44,6 +44,8 @@ pub struct Registered {
     pub publisher: String,
     pub location: Option<PathBuf>,
     pub size: u64,
+    /// 软件自带的卸载命令。只有需要管理员权限才能改写的登记项才会填写。
+    pub uninstall: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,6 +250,7 @@ pub struct Item {
     pub size: u64,
     pub kind: Kind,
     pub advice: Advice,
+    pub uninstall: Option<String>,
 }
 
 /// 不进入查找的位置：系统、软件自己的目录、隐藏目录、代码项目。
@@ -310,6 +313,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
             size: measured.filter(|s| *s > 0).unwrap_or(r.size),
             kind: Kind::Installed,
             advice,
+            uninstall: r.uninstall.clone(),
         });
     }
 
@@ -335,6 +339,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
                     kind: Kind::Portable,
                     advice: judge(&path, env),
                     path: Some(path),
+                    uninstall: None,
                 });
             }
             continue;
@@ -371,11 +376,46 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
                     Kind::SingleFile
                 },
                 advice,
+                uninstall: None,
             });
         }
     }
     items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
     items
+}
+
+/// 用户自己的文件夹，父文件夹在前。不含系统、软件、游戏、代码项目、聊天数据和隐藏的位置，
+/// 这些地方的文件由各自的程序管理，不能当成个人文件来清理。
+pub fn user_dirs(ix: &Index, env: &Environment) -> Vec<(Id, PathBuf)> {
+    const MANAGED: &[&str] = &["steamapps", "xboxgames", "windowsapps", "perflogs"];
+    let mut out = Vec::new();
+    let mut stack: Vec<(Id, PathBuf)> = ix
+        .roots()
+        .iter()
+        .map(|&r| (r, PathBuf::from(ix.name(r))))
+        .collect();
+    while let Some((dir, path)) = stack.pop() {
+        let is_root = ix.get(dir).parent == NONE;
+        let listed = ix.children(dir).map(|c| (ix.name(c), ix.get(c).is_dir()));
+        let installed = || {
+            let here = |r: &Registered| r.location.as_deref().is_some_and(|l| is_within(&path, l));
+            env.registered.iter().any(here)
+        };
+        if !is_root && !is_shared_folder(&path) && (app_folder(listed) || installed()) {
+            continue;
+        }
+        for c in ix.children(dir) {
+            let managed = MANAGED.contains(&ix.name(c).to_ascii_lowercase().as_str());
+            if ix.get(c).is_dir() && !managed {
+                let child = path.join(ix.name(c));
+                if !skip_dir(ix, c, Some(&child), env) {
+                    stack.push((c, child));
+                }
+            }
+        }
+        out.push((dir, path));
+    }
+    out
 }
 
 /// 桌面、下载等公共文件夹里即使混有 dll 也不是一个软件。

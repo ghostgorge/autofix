@@ -23,6 +23,40 @@ impl SettingsView {
             ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                 self.locations(ui, env);
                 ui.add_space(12.0);
+                if cfg!(windows) {
+                    ui.label(theme::title("系统", 14.0));
+                    ui.checkbox(&mut env.config.elevate, "启动时获取管理员权限")
+                        .on_hover_text(
+                            "扫描更快，也能清理系统目录里的垃圾。每次启动时 Windows 会弹窗确认。\n关闭后以普通权限运行，搜索和整理不受影响。",
+                        );
+                    let mut menu = env.config.context_menu;
+                    if ui
+                        .checkbox(&mut menu, "在资源管理器的文件夹右键菜单里显示")
+                        .changed()
+                    {
+                        match crate::platform::set_context_menu(menu) {
+                            Ok(()) => env.config.context_menu = menu,
+                            Err(e) => env.actions.push(Action::Error(e)),
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+                if !env.config.keep.is_empty() {
+                    ui.label(theme::title("清理时始终保留", 14.0));
+                    let mut remove = None;
+                    for (i, p) in env.config.keep.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("移除").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.add(egui::Label::new(p.to_string_lossy()).truncate());
+                        });
+                    }
+                    if let Some(i) = remove {
+                        env.config.keep.remove(i);
+                    }
+                    ui.add_space(12.0);
+                }
 
                 ui.label(theme::title("外观", 14.0));
                 ui.horizontal(|ui| {

@@ -1,6 +1,6 @@
 [package]
 name = "autofix"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "极速文件搜索、磁盘空间可视化与文件自动整理工具"
 
@@ -19,7 +19,10 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11"] }
+encoding_rs = "0.8.44"
 egui_extras = { version = "0.38.1", default-features = false }
+kamadak-exif = "0.6.2"
+lopdf = { version = "0.48.0", default-features = false }
 memchr = "2.8.4"
 notify = "9.0.1"
 opener = { version = "0.9.0", features = ["reveal"] }
@@ -29,6 +32,7 @@ regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 trash = "5.4.2"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 # 没有可用的 OpenGL 驱动时改用 DirectX，见 main.rs。
@@ -41,6 +45,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Threading",

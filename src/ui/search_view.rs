@@ -53,6 +53,11 @@ impl SearchView {
         }
     }
 
+    pub fn search_for(&mut self, text: String) {
+        self.request.text = text;
+        self.want_focus = true;
+    }
+
     pub fn focus(&mut self) {
         self.want_focus = true;
     }

@@ -139,9 +139,32 @@ pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub use imp::{
-    drives, environment, is_elevated, open_volume, prepare_process, restart_elevated,
-    set_folder_icon,
+    DirGuard, can_elevate, drives, empty_recycle_bin, environment, in_use, is_elevated,
+    open_volume, prepare_process, recycle_bin, restart_elevated, run_uninstaller, running,
+    set_context_menu, set_folder_icon, update_pending,
 };
+
+/// 解析掉路径里的联接点和短文件名，得到真实位置。网络位置返回 `None`。
+pub fn real_path(path: &Path) -> Option<PathBuf> {
+    let p = std::fs::canonicalize(path).ok()?;
+    if !cfg!(windows) {
+        return Some(p);
+    }
+    let text = p.to_str()?;
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    (plain.as_bytes().get(1) == Some(&b':')).then(|| PathBuf::from(plain))
+}
+
+/// 链接、联接点等指向别处的条目。它们背后是别人的文件，清理时既不进入也不删除。
+pub fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
 
 const ICON_NOTE: &str = "由 autofix 整理";
 
@@ -160,24 +183,27 @@ pub fn clear_folder_icon(dir: &Path) {
     }
 }
 
-/// 从命令行里取出程序路径，例如 `"C:\\x\\a.exe" -run` 或 `C:\\x\\a.exe,0`。
+/// 从命令行里取出程序路径，例如 `"C:\x\a.exe" -run` 或 `C:\x\a.exe,0`。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn program_in(command: &str) -> Option<PathBuf> {
+    split_command(command).map(|c| c.0)
+}
+
+/// 把命令行拆成程序路径和参数。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_command(command: &str) -> Option<(PathBuf, &str)> {
     let c = command.trim().trim_start_matches(r"\??\");
-    let c = match c.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => {
-            let end = c.to_ascii_lowercase().find(".exe")? + 4;
-            c.get(..end)?
-        }
+    let (program, args) = match c.strip_prefix('"') {
+        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
+        None => c.split_at_checked(c.to_ascii_lowercase().find(".exe")? + 4)?,
     };
     // `%ProgramFiles%\...` 这类写法先展开环境变量。
-    let c = match c.strip_prefix('%').and_then(|r| r.split_once('%')) {
+    let program = match program.strip_prefix('%').and_then(|r| r.split_once('%')) {
         Some((var, rest)) => format!("{}{rest}", std::env::var(var).ok()?),
-        None => c.to_owned(),
+        None => program.to_owned(),
     };
-    let p = PathBuf::from(c);
-    p.is_absolute().then_some(p)
+    let p = PathBuf::from(program);
+    p.is_absolute().then_some((p, args.trim()))
 }
 
 #[cfg(windows)]
@@ -185,25 +211,35 @@ mod imp {
     use super::*;
     use crate::category::Category;
     use crate::software::{self, Environment, Holder, Registered};
+    use std::collections::HashSet;
     use std::fs::{self, File};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::ptr::{null, null_mut};
     use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS,
+        TOKEN_QUERY, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, GetDiskFreeSpaceExW,
-        GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
-        INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        SetFileAttributesW,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
+        GetLogicalDrives, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileAttributesW,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::Shell::{
+        SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHQUERYRBINFO,
+        SHQueryRecycleBinW, ShellExecuteW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     const DRIVE_REMOVABLE: u32 = 2;
@@ -284,43 +320,202 @@ mod imp {
             .collect()
     }
 
-    pub fn is_elevated() -> bool {
+    fn token_info<T: Default>(class: TOKEN_INFORMATION_CLASS) -> Option<T> {
         unsafe {
             let mut token: HANDLE = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return false;
+                return None;
             }
-            let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut info = T::default();
             let mut len = 0u32;
             let ok = GetTokenInformation(
                 token,
-                TokenElevation,
+                class,
                 (&raw mut info).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
+                size_of::<T>() as u32,
                 &mut len,
             );
             CloseHandle(token);
-            ok != 0 && info.TokenIsElevated != 0
+            (ok != 0).then_some(info)
         }
     }
 
-    /// 弹出 UAC 并启动一个管理员权限的新实例；返回 false 表示用户取消。
-    pub fn restart_elevated() -> bool {
-        let Ok(exe) = std::env::current_exe().and_then(|p| wide_path(&p)) else {
-            return false;
-        };
-        let verb = wide("runas");
+    pub fn is_elevated() -> bool {
+        token_info::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|i| i.TokenIsElevated != 0)
+    }
+
+    /// 当前用户是管理员，只是这个进程还没有提升权限。标准用户提权会换成另一个账户，
+    /// 看到的就不是自己的“下载”“桌面”，所以不自动提权。
+    pub fn can_elevate() -> bool {
+        token_info::<TOKEN_ELEVATION_TYPE>(TokenElevationType) == Some(TokenElevationTypeLimited)
+    }
+
+    fn shell_execute(verb: Option<&str>, file: &Path, args: &str) -> io::Result<()> {
+        let file = wide_path(file)?;
+        let verb = verb.map(wide);
+        let args = wide(args);
         let r = unsafe {
             ShellExecuteW(
                 null_mut(),
-                verb.as_ptr(),
-                exe.as_ptr(),
-                null(),
+                verb.as_ref().map_or(null(), |v| v.as_ptr()),
+                file.as_ptr(),
+                args.as_ptr(),
                 null(),
                 SW_SHOWNORMAL,
             )
         };
-        r as usize > 32
+        if r as usize > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// 弹出 UAC 并以管理员权限启动一个新实例；返回 false 表示用户取消。
+    pub fn restart_elevated(args: &str) -> bool {
+        std::env::current_exe().is_ok_and(|exe| shell_execute(Some("runas"), &exe, args).is_ok())
+    }
+
+    /// 把注册表里的卸载命令拆成程序和参数，形如 `"C:\x\unins000.exe" /S` 或 `MsiExec.exe /I{…}`。
+    pub(super) fn uninstall_command(command: &str) -> Option<(PathBuf, String)> {
+        let command = command.trim();
+        if !command.to_ascii_lowercase().starts_with("msiexec") {
+            return split_command(command).map(|(p, a)| (p, a.to_owned()));
+        }
+        let code = &command[command.find('{')?..];
+        let code = &code[..=code.find('}')?];
+        let windows = std::env::var_os("SystemRoot")?;
+        // 很多软件登记的是 /I（修改），这里明确要求卸载。
+        let msi = Path::new(&windows).join(r"System32\msiexec.exe");
+        Some((msi, format!("/X{code}")))
+    }
+
+    /// 运行软件自带的卸载程序。
+    pub fn run_uninstaller(command: &str) -> Result<(), String> {
+        let (program, args) = uninstall_command(command).ok_or("卸载命令无法识别")?;
+        if !program.is_file() {
+            return Err(format!("找不到卸载程序 {}", program.display()));
+        }
+        shell_execute(None, &program, &args).map_err(|e| format!("无法启动卸载程序：{e}"))
+    }
+
+    /// 正在运行的程序文件名，小写。
+    pub fn running() -> HashSet<String> {
+        let mut out = HashSet::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snap, &mut e);
+            while more != 0 {
+                out.insert(from_wide(&e.szExeFile).to_lowercase());
+                more = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    /// 回收站里的 (项数, 字节数)，包含所有磁盘。
+    pub fn recycle_bin() -> Option<(u64, u64)> {
+        let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SHQUERYRBINFO>() as u32;
+        let r = unsafe { SHQueryRecycleBinW(null(), &mut info) };
+        // 结构体按 1 字节对齐，先取出值再使用。
+        let (n, size) = (info.i64NumItems, info.i64Size);
+        (r == 0).then_some((n.max(0) as u64, size.max(0) as u64))
+    }
+
+    pub fn empty_recycle_bin() -> Result<(), String> {
+        let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+        match unsafe { SHEmptyRecycleBinW(null_mut(), null(), flags) } {
+            0 => Ok(()),
+            e => Err(format!("清空回收站失败（{e:#x}）")),
+        }
+    }
+
+    /// Windows 更新已经装了一半，正等待重启。
+    pub fn update_pending() -> bool {
+        [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+        ]
+        .iter()
+        .any(|k| LOCAL_MACHINE.open(k).is_ok())
+    }
+
+    /// 文件被其他程序打开着。
+    pub fn in_use(path: &Path) -> bool {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .is_err_and(|e| e.raw_os_error() == Some(32))
+    }
+
+    /// 打开着一个文件夹，期间它不能被改名、删除或换成指向别处的链接。以管理员身份删除文件时，
+    /// 靠它保证路径不会在检查之后被掉包。
+    pub struct DirGuard(#[allow(dead_code)] File);
+
+    impl DirGuard {
+        pub fn open(dir: &Path) -> io::Result<DirGuard> {
+            let f = fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(dir)?;
+            let meta = f.metadata()?;
+            if !meta.is_dir() || is_reparse(&meta) {
+                return Err(io::Error::other("文件夹已经变成链接"));
+            }
+            Ok(DirGuard(f))
+        }
+    }
+
+    const MENU: [(&str, &str, &str, &str); 3] = [
+        (
+            r"Directory\shell",
+            "autofix.organize",
+            "用 autofix 整理",
+            "--organize",
+        ),
+        (
+            r"Directory\shell",
+            "autofix.space",
+            "用 autofix 查看空间占用",
+            "--space",
+        ),
+        (
+            r"Drive\shell",
+            "autofix.space",
+            "用 autofix 查看空间占用",
+            "--space",
+        ),
+    ];
+
+    /// 在资源管理器的右键菜单里加入或移除本程序，只影响当前用户。
+    pub fn set_context_menu(on: bool) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe.to_string_lossy();
+        let apply = || -> windows_registry::Result<()> {
+            for (at, key, title, arg) in MENU {
+                let parent = CURRENT_USER.create(format!(r"Software\Classes\{at}"))?;
+                if on {
+                    let item = parent.create(key)?;
+                    item.set_string("", title)?;
+                    item.set_string("Icon", format!("\"{exe}\""))?;
+                    let command = item.create("command")?;
+                    command.set_string("", format!("\"{exe}\" {arg} \"%1\""))?;
+                } else if parent.open(key).is_ok() {
+                    parent.remove_tree(key)?;
+                }
+            }
+            Ok(())
+        };
+        apply().map_err(|e| format!("无法修改右键菜单：{e}"))
     }
 
     /// 打开 `C:\` 对应的卷设备用于读取 MFT。只有整盘的 NTFS 根路径才可以。
@@ -432,12 +627,16 @@ mod imp {
     fn installed() -> Vec<Registered> {
         const UNINSTALL: &str = r"Microsoft\Windows\CurrentVersion\Uninstall";
         let sources = [
-            (LOCAL_MACHINE, format!(r"SOFTWARE\{UNINSTALL}")),
-            (LOCAL_MACHINE, format!(r"SOFTWARE\WOW6432Node\{UNINSTALL}")),
-            (CURRENT_USER, format!(r"SOFTWARE\{UNINSTALL}")),
+            (LOCAL_MACHINE, format!(r"SOFTWARE\{UNINSTALL}"), true),
+            (
+                LOCAL_MACHINE,
+                format!(r"SOFTWARE\WOW6432Node\{UNINSTALL}"),
+                true,
+            ),
+            (CURRENT_USER, format!(r"SOFTWARE\{UNINSTALL}"), false),
         ];
         let mut out = Vec::new();
-        for (root, path) in sources {
+        for (root, path, trusted) in sources {
             for (_, k) in subkeys(root, &path) {
                 let text = |n: &str| k.get_string(n).unwrap_or_default().trim().to_owned();
                 let name = text("DisplayName");
@@ -464,6 +663,9 @@ mod imp {
                         })
                 });
                 out.push(Registered {
+                    uninstall: Some(text("UninstallString"))
+                        // 当前用户的登记项任何程序都能改写，不拿来直接运行。
+                        .filter(|c| trusted && !c.is_empty()),
                     name,
                     version: text("DisplayVersion"),
                     publisher: text("Publisher"),
@@ -568,6 +770,7 @@ mod imp {
     use super::*;
     use crate::category::Category;
     use crate::software::Environment;
+    use std::collections::HashSet;
     use std::fs::{self, File};
 
     pub fn prepare_process() {}
@@ -590,8 +793,54 @@ mod imp {
         false
     }
 
-    pub fn restart_elevated() -> bool {
+    pub fn restart_elevated(_args: &str) -> bool {
         false
+    }
+
+    pub fn can_elevate() -> bool {
+        false
+    }
+
+    pub fn run_uninstaller(_command: &str) -> Result<(), String> {
+        Err("只能在 Windows 上卸载软件".into())
+    }
+
+    pub fn running() -> HashSet<String> {
+        HashSet::new()
+    }
+
+    pub fn recycle_bin() -> Option<(u64, u64)> {
+        None
+    }
+
+    pub fn empty_recycle_bin() -> Result<(), String> {
+        Err("只能在 Windows 上清空回收站".into())
+    }
+
+    pub fn update_pending() -> bool {
+        false
+    }
+
+    pub fn in_use(_path: &Path) -> bool {
+        false
+    }
+
+    /// 见 Windows 版的说明。这里只检查当下不是链接。
+    pub struct DirGuard;
+
+    impl DirGuard {
+        pub fn open(dir: &Path) -> io::Result<DirGuard> {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.is_dir() {
+                Ok(DirGuard)
+            } else {
+                Err(io::Error::other("文件夹已经变成链接"))
+            }
+        }
+    }
+
+    pub fn set_context_menu(_on: bool) -> Result<(), String> {
+        Err("只能在 Windows 上使用右键菜单".into())
     }
 
     pub fn open_volume(_root: &str) -> Option<io::Result<File>> {
@@ -616,6 +865,37 @@ mod imp {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_commands() {
+        let go = |c: &str| {
+            let (p, a) = imp::uninstall_command(c)?;
+            Some((p.to_string_lossy().into_owned(), a))
+        };
+        assert_eq!(
+            go(r#""C:\Program Files\7-Zip\Uninstall.exe" /S "a b""#).unwrap(),
+            (
+                r"C:\Program Files\7-Zip\Uninstall.exe".into(),
+                r#"/S "a b""#.into()
+            )
+        );
+        assert_eq!(
+            go(r"C:\Soft Ware\unins000.exe").unwrap(),
+            (r"C:\Soft Ware\unins000.exe".into(), String::new())
+        );
+        let (msi, args) = go("MsiExec.exe /I{90140000-0011} REBOOT=1").unwrap();
+        assert!(msi.ends_with(r"System32\msiexec.exe"));
+        assert_eq!(args, "/X{90140000-0011}");
+        for bad in [
+            "",
+            "rundll32 x.dll,Uninstall",
+            "MsiExec.exe /I",
+            "unins.exe /S",
+        ] {
+            assert_eq!(go(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn containment() {

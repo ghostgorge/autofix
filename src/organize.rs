@@ -8,6 +8,7 @@
 
 use crate::category::{Category, extension};
 use crate::chat::{self, Verdict as ChatFile};
+use crate::content;
 use crate::dedup;
 use crate::index::{Entry, Id, Index, NONE, NewEntry, flag, fold};
 use crate::naming::{self, FileDate};
@@ -18,6 +19,7 @@ use crate::software::{self, Environment, Verdict};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -113,6 +115,10 @@ pub struct Job {
     pub software: Option<Arc<Environment>>,
     /// 给分类文件夹换上对应图标。
     pub icons: bool,
+    /// 名字看不出内容的文档读取开头的标题，照片读取拍摄时间。
+    pub content: bool,
+    /// 只规范文件名，文件留在原来的文件夹。
+    pub in_place: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +163,9 @@ pub struct Plan {
     pub duplicate_bytes: u64,
     /// 微信加密保存的聊天图片。
     pub encrypted: usize,
+    /// 根据内容里的标题归类或命名的文件。
+    pub by_content: usize,
+    pub in_place_only: bool,
 }
 
 const DUPLICATE_FOLDER: &str = "重复文件";
@@ -344,6 +353,10 @@ struct Candidate<'a> {
     /// 命中的规则或默认模板。
     target: &'a [String],
     duplicate: bool,
+    /// 从内容里读到的标题。
+    title: Option<String>,
+    /// 归类依据的是标题而不是文件名。
+    by_title: bool,
 }
 
 impl Candidate<'_> {
@@ -362,7 +375,10 @@ impl Candidate<'_> {
         if naming == Naming::Keep {
             return self.name.to_owned();
         }
-        let mut stem = naming::clean_stem(stem, self.category, self.date);
+        let mut stem = match &self.title {
+            Some(t) if naming::is_vague(stem) => t.clone(),
+            _ => naming::clean_stem(stem, self.category, self.date),
+        };
         if naming == Naming::Dated
             && let Some(d) = self.date
             && !stem.contains(&d.day_text())
@@ -374,23 +390,6 @@ impl Candidate<'_> {
         } else {
             format!("{stem}.{}", ext.to_lowercase())
         }
-    }
-}
-
-/// 聊天软件按月份存放文件，文件夹名就是收到的月份。换过电脑或迁移过记录后，文件自身的
-/// 修改时间会变，与文件夹不一致时以文件夹为准。
-fn chat_date(path: &Path, mtime: u32) -> Option<FileDate> {
-    let own = FileDate::from_mtime(mtime);
-    let folder = path
-        .ancestors()
-        .skip(1)
-        .take(6)
-        .filter_map(|p| p.file_name()?.to_str())
-        .find_map(FileDate::from_month_folder);
-    match (own, folder) {
-        (Some(a), Some(b)) if (a.year, a.month) == (b.year, b.month) => Some(a),
-        (_, Some(b)) => Some(b),
-        (own, None) => own,
     }
 }
 
@@ -413,6 +412,12 @@ fn check_locations(job: &Job) -> Result<()> {
                 root.display()
             );
         }
+    }
+    if job.in_place {
+        if job.chat {
+            bail!("聊天软件里的文件不能直接改名，否则聊天记录里会打不开。请选择整理到其他文件夹。");
+        }
+        return Ok(());
     }
     if !job.dest.is_absolute() {
         bail!("“整理到”需要填写完整路径，例如 D:\\整理好的文件");
@@ -496,7 +501,11 @@ fn plan_app(job: &Job, dir: PathBuf, names: &mut Names, progress: &Progress) -> 
         None => software::Advice {
             verdict: Verdict::Careful,
             reason: "软件文件夹".into(),
-            tip: "软件要整个移动，不能拆开。".into(),
+            tip: if job.in_place {
+                "里面的文件互相引用，不能改名。".into()
+            } else {
+                "软件要整个移动，不能拆开。".into()
+            },
         },
     };
     let mut kept = Kept {
@@ -505,7 +514,8 @@ fn plan_app(job: &Job, dir: PathBuf, names: &mut Names, progress: &Progress) -> 
         reason: advice.reason,
         tip: advice.tip,
     };
-    if job.software.is_none() || kept.verdict == Verdict::Fixed || job.copy {
+    let stay = job.copy || job.in_place;
+    if job.software.is_none() || kept.verdict == Verdict::Fixed || stay {
         return Err(kept);
     }
     let folders = parse_target(PORTABLE_FOLDER).expect("内置路径有效");
@@ -553,15 +563,23 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
         }
         rules.push((q, parse_target(&r.target)?));
     }
-    if template.is_none() && rules.is_empty() {
+    if job.in_place && job.naming == Naming::Keep {
+        bail!("请先选择一种命名方式");
+    }
+    if template.is_none() && rules.is_empty() && !job.in_place {
         bail!("请选择整理方式，或至少启用一条规则");
     }
 
     let mut plan = Plan {
         sources: job.sources.clone(),
-        dest: job.dest.clone(),
+        dest: if job.in_place {
+            job.sources[0].clone()
+        } else {
+            job.dest.clone()
+        },
         copy: job.copy,
-        icons: job.icons,
+        icons: job.icons && !job.in_place,
+        in_place_only: job.in_place,
         ..Plan::default()
     };
     let mut names = Names::default();
@@ -575,7 +593,7 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
 
     let own_exe = std::env::current_exe().ok();
     let mut scratch = Vec::new();
-    let mut files = Vec::new();
+    let mut found: Vec<(Id, PathBuf, Option<&[String]>)> = Vec::new();
     for id in ids {
         let e = ix.get(id);
         let name = ix.name(id);
@@ -589,28 +607,59 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
             plan.encrypted += 1;
             continue;
         }
+        // 程序和代码靠文件名互相引用，不能单独改名。
+        let referenced = matches!(
+            e.category(),
+            Category::Code | Category::Program | Category::Other
+        );
         if judged == ChatFile::Ignore
             || should_ignore(name, e)
             || in_hidden_dir(&ix, e)
             || own_exe.as_deref() == Some(&src)
+            || (job.in_place && referenced)
         {
             plan.ignored += 1;
             continue;
         }
-        let target = rules
+        let rule = rules
             .iter()
             .find(|(q, _)| q.matches(&ix, id, e, &mut scratch))
-            .map(|(_, t)| t)
-            .or(template.as_ref());
-        let Some(target) = target else {
+            .map(|(_, t)| &t[..]);
+        found.push((id, src, rule));
+    }
+
+    let peeks = peek(job, &ix, &found, progress);
+    if progress.cancel.load(Relaxed) {
+        bail!("已取消");
+    }
+    let mut files = Vec::new();
+    for ((id, src, rule), peeked) in found.into_iter().zip(peeks) {
+        let (e, name) = (ix.get(id), ix.name(id));
+        // 名字没有命中规则的，再用标题试一次。
+        let by_title = match (&peeked.title, rule) {
+            (Some(t), None) => {
+                let shown = format!("{t}.{}", split_name(name).1);
+                let folder = src.parent().unwrap_or(&src).to_string_lossy();
+                rules
+                    .iter()
+                    .find(|(q, _)| q.matches_as(&folder, &shown, e.size, e.mtime))
+                    .map(|(_, t)| &t[..])
+            }
+            _ => None,
+        };
+        let Some(target) = (if job.in_place {
+            Some(&[][..])
+        } else {
+            rule.or(by_title).or(template.as_deref())
+        }) else {
             plan.unmatched += 1;
             continue;
         };
         files.push(Candidate {
             date: if job.chat {
-                chat_date(&src, e.mtime)
+                chat::received(&src, e.mtime)
             } else {
-                FileDate::from_mtime(e.mtime)
+                peeked.taken.or_else(|| FileDate::from_mtime(e.mtime))
             },
             src,
             name,
@@ -618,10 +667,12 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
             category: e.category(),
             target,
             duplicate: false,
+            title: peeked.title,
+            by_title: by_title.is_some(),
         });
     }
 
-    if job.dedup || job.copy {
+    if (job.dedup || job.copy) && !job.in_place {
         drop_duplicates(job, &mut files, &mut plan, progress);
     }
     if progress.cancel.load(Relaxed) {
@@ -635,7 +686,11 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
             if f.duplicate || !f.target.iter().any(|t| t.contains("{名称}")) {
                 return None;
             }
-            let topic = naming::topic(split_name(f.name).0)?;
+            let stem = split_name(f.name).0;
+            let topic = naming::topic(match &f.title {
+                Some(t) if naming::is_vague(stem) => t,
+                _ => stem,
+            })?;
             Some((expand(f.target, &f.facts("")), fold(&topic), topic))
         })
         .collect();
@@ -660,12 +715,23 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
         } else {
             expand(f.target, &f.facts(topic))
         };
-        let dir = folders.iter().fold(job.dest.clone(), |d, x| d.join(x));
-        if f.src.parent().is_some_and(|p| platform::is_within(p, &dir)) {
-            plan.in_place += 1;
-            continue;
-        }
         let mut name = f.final_name(job.naming);
+        let (dir, folder) = if job.in_place {
+            let Some(dir) = f.src.parent() else { continue };
+            // 只差大小写时不值得改名。
+            if fold(&name) == fold(f.name) {
+                plan.in_place += 1;
+                continue;
+            }
+            (dir.to_owned(), shown_folder(&job.sources, dir))
+        } else {
+            let dir = folders.iter().fold(job.dest.clone(), |d, x| d.join(x));
+            if f.src.parent().is_some_and(|p| platform::is_within(p, &dir)) {
+                plan.in_place += 1;
+                continue;
+            }
+            (dir, folders.join(std::path::MAIN_SEPARATOR_STR))
+        };
         // 名字相同而内容不同的，用日期区分比 (1)、(2) 更清楚。
         if job.naming != Naming::Keep
             && let Some(d) = f.date.map(|d| d.day_text())
@@ -680,23 +746,74 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
             };
         }
         let name = names.claim(&dir, &name, false);
+        let renamed = job.naming != Naming::Keep && naming::is_vague(split_name(f.name).0);
+        let by_content = f.title.as_ref().filter(|_| f.by_title || renamed);
+        plan.by_content += by_content.is_some() as usize;
         plan.moves.push(Move {
             dest: dir.join(name),
-            folder: folders.join(std::path::MAIN_SEPARATOR_STR),
+            folder,
             src: f.src.clone(),
             size: f.size,
             category: f.category,
             is_dir: false,
             enabled: true,
-            tip: f
-                .duplicate
-                .then(|| "与另一个文件内容完全相同，确认后可以自行删除。".into()),
+            tip: if f.duplicate {
+                Some("与另一个文件内容完全相同，确认后可以自行删除。".into())
+            } else {
+                by_content.map(|t| format!("根据内容判断，文件里的标题是“{t}”。"))
+            },
         });
     }
     plan.moves
         .sort_by(|a, b| a.folder.cmp(&b.folder).then_with(|| a.dest.cmp(&b.dest)));
     plan.kept.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(plan)
+}
+
+/// 从文件内容里读到的信息。
+#[derive(Default)]
+struct Peek {
+    title: Option<String>,
+    taken: Option<FileDate>,
+}
+
+/// 只读取有必要读的文件：名字没有命中规则或看不出内容的文档，以及照片。
+fn peek(
+    job: &Job,
+    ix: &Index,
+    files: &[(Id, PathBuf, Option<&[String]>)],
+    progress: &Progress,
+) -> Vec<Peek> {
+    files
+        .par_iter()
+        .map(|(id, path, rule)| {
+            let (e, name) = (ix.get(*id), ix.name(*id));
+            let mut out = Peek::default();
+            // 仅在云端的文件一读取就会触发下载。
+            if !job.content || e.flags & flag::NOSPACE != 0 || progress.cancel.load(Relaxed) {
+                return out;
+            }
+            let vague = || job.naming != Naming::Keep && naming::is_vague(split_name(name).0);
+            if content::is_readable(name) {
+                if (rule.is_none() && !job.in_place) || vague() {
+                    out.title = content::title(path);
+                }
+            } else if !job.chat && content::has_taken_date(name) {
+                out.taken = content::taken(path);
+            }
+            out
+        })
+        .collect()
+}
+
+/// 原地改名时用来分组显示的文件夹，从来源文件夹的名字开始。
+fn shown_folder(sources: &[PathBuf], dir: &Path) -> String {
+    let base = sources
+        .iter()
+        .find(|s| dir.starts_with(s))
+        .and_then(|s| s.parent());
+    let rel = base.and_then(|b| dir.strip_prefix(b).ok()).unwrap_or(dir);
+    rel.to_string_lossy().into_owned()
 }
 
 fn scan_sources(
@@ -907,6 +1024,9 @@ enum Log {
         time: i64,
         sources: Vec<PathBuf>,
         dest: PathBuf,
+        /// 只改了文件名。
+        #[serde(default)]
+        renamed: bool,
     },
     Mkdir(PathBuf),
     /// 给这个文件夹换过图标。
@@ -950,6 +1070,7 @@ impl Journal {
                         time: now.timestamp(),
                         sources: plan.sources.clone(),
                         dest: plan.dest.clone(),
+                        renamed: plan.in_place_only,
                     })?;
                     return Ok(j);
                 }
@@ -1135,6 +1256,7 @@ pub struct Session {
     pub dest: PathBuf,
     pub moved: usize,
     pub copy: bool,
+    pub renamed: bool,
 }
 
 struct Record {
@@ -1158,6 +1280,7 @@ fn read_journal(path: &Path) -> Result<Record> {
                 time,
                 sources,
                 dest,
+                renamed,
             } => {
                 session = Some(Session {
                     journal: path.to_owned(),
@@ -1169,6 +1292,7 @@ fn read_journal(path: &Path) -> Result<Record> {
                     dest,
                     moved: 0,
                     copy: false,
+                    renamed,
                 });
             }
             Log::Mkdir(d) => created.push(d),
@@ -1271,6 +1395,7 @@ pub fn undo(journal: &Path) -> Result<Undone> {
             time: s.time.timestamp(),
             sources: s.sources.clone(),
             dest: s.dest.clone(),
+            renamed: s.renamed,
         }];
         lines.extend(record.created.into_iter().map(Log::Mkdir));
         lines.extend(record.icons.into_iter().map(Log::Icon));
@@ -1700,5 +1825,118 @@ mod tests {
         let mut f = fs::OpenOptions::new().append(true).open(&j).unwrap();
         f.write_all(b"{\"Move\":{\"from\":\"/x").unwrap();
         assert_eq!(undo(&j).unwrap().restored, 2);
+    }
+
+    #[test]
+    fn documents_are_judged_by_their_title() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("下载");
+        fs::create_dir(&dir).unwrap();
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        for (from, to) in [
+            ("contract.pdf", "5f4dcc3b5aa765d61d8327deb882cf99.pdf"),
+            ("invoice.pdf", "dzfp_24312000000012345678_20240506.pdf"),
+            ("contract.pdf", "设备清单.pdf"),
+            ("photo.jpg", "IMG_0001.jpg"),
+        ] {
+            fs::copy(data.join(from), dir.join(to)).unwrap();
+        }
+        fs::write(dir.join("随便写写.txt"), "这是一份合同。").unwrap();
+        let mut job = Job {
+            sources: vec![dir.clone()],
+            dest: dir.clone(),
+            template: Some("{类型}/{年}".into()),
+            rules: default_rules(),
+            naming: Naming::Clean,
+            content: true,
+            ..Job::default()
+        };
+        let go = |job: &Job| -> Vec<String> {
+            let p = plan(job, &Progress::default()).unwrap();
+            let rel = |m: &Move| {
+                m.dest
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            p.moves.iter().map(|m| rel(m).replace('\\', "/")).collect()
+        };
+        let year = Local::now().format("%Y");
+        assert_eq!(
+            go(&job),
+            [
+                "图片/2021/IMG_0001.jpg".to_owned(),
+                format!("文档/{year}/随便写写.txt"),
+                "文档/发票票据/电子发票_24312000000012345678.pdf".into(),
+                // 名字有意义的只用标题归类，不改名。
+                "文档/合同协议/设备清单.pdf".into(),
+                "文档/合同协议/设备采购合同.pdf".into(),
+            ]
+        );
+        job.content = false;
+        assert!(go(&job).iter().all(|p| !p.contains("合同协议")));
+    }
+
+    #[test]
+    fn renaming_in_place_can_be_undone() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("src");
+        for (name, text) in [
+            ("子/报告(1).docx", "a"),
+            ("子/方案.docx", "b"),
+            ("子/方案 - 副本.docx", "c"),
+            ("子/main(1).py", "code"),
+            ("软件/app.exe", "x"),
+            ("软件/core.dll", "x"),
+            ("软件/说明(1).txt", "x"),
+            ("照片(2).JPG", "p"),
+        ] {
+            let p = dir.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        let before = tree(&t);
+        let job = Job {
+            sources: vec![dir.clone()],
+            recurse: true,
+            naming: Naming::Clean,
+            in_place: true,
+            icons: true,
+            ..Job::default()
+        };
+        let p = plan(&job, &Progress::default()).unwrap();
+        let day = FileDate::from_mtime(Local::now().timestamp() as u32)
+            .unwrap()
+            .day_text();
+        let mut names: Vec<_> = p
+            .moves
+            .iter()
+            .map(|m| {
+                m.dest
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "子/报告.docx".into(),
+                format!("子/方案_{day}.docx"),
+                "照片.jpg".into()
+            ]
+        );
+        let history = t.path().join("history");
+        let out = execute(&p, &Progress::default(), &history).unwrap();
+        assert_eq!((out.moved, out.failed.len()), (3, 0));
+        assert!(dir.join("子/报告.docx").exists() && !dir.join("子/报告(1).docx").exists());
+        assert!(dir.join("软件/说明(1).txt").exists() && dir.join("子/main(1).py").exists());
+        // 已经规范的不再出现。
+        assert!(plan(&job, &Progress::default()).unwrap().moves.is_empty());
+        undo(&sessions(&history)[0].journal).unwrap();
+        assert_eq!(tree(&t), before);
     }
 }

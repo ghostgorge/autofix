@@ -1,6 +1,7 @@
 use super::search_view::chip;
 use super::software_view::verdict_icon;
-use super::{Action, Env, elided, empty_state, format, theme};
+use super::task::Task;
+use super::{Action, Env, disclosure, elided, empty_state, format, theme};
 use crate::chat::{self, Account};
 use crate::config;
 use crate::engine::Phase;
@@ -10,8 +11,8 @@ use crate::organize::{
 use crate::platform;
 use crate::scan::Progress;
 use eframe::egui::{
-    self, Align, Button, CollapsingHeader, Color32, ComboBox, Grid, Label, Layout, ProgressBar,
-    RichText, ScrollArea, Sense, Spinner, TextEdit, Ui, pos2, vec2,
+    self, Align, Button, CollapsingHeader, Color32, ComboBox, Grid, Label, Layout, RichText,
+    ScrollArea, Sense, TextEdit, Ui, pos2, vec2,
 };
 use parking_lot::Mutex;
 use std::collections::HashSet;
@@ -21,17 +22,8 @@ use std::sync::atomic::Ordering::Relaxed;
 
 enum Done {
     Planned(Result<Plan, String>),
-    Executed(Result<Outcome, String>, bool),
+    Executed(Result<Outcome, String>, &'static str),
     Undone(Result<Undone, String>),
-}
-
-/// 正在后台运行的任务。
-struct Task {
-    label: &'static str,
-    progress: Arc<Progress>,
-    /// 总数已知时显示进度条。
-    total: usize,
-    result: Arc<Mutex<Option<Done>>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -69,12 +61,18 @@ pub struct OrganizeView {
     /// 用户自己改过目标，之后切换来源不再自动填写。
     dest_edited: bool,
     recurse: bool,
+    /// 只规范文件名，不移动。
+    in_place: bool,
     copy_chat: bool,
+    /// 找到聊天账号后自动选中。
+    want_chat: bool,
+    /// 从首页或右键菜单进来，直接开始预览。
+    auto: bool,
     accounts: Arc<Mutex<Option<Vec<Account>>>>,
     accounts_for: u64,
     preview: Option<Preview>,
     result: Option<(String, Vec<(PathBuf, String)>)>,
-    task: Option<Task>,
+    task: Option<Task<Done>>,
     sessions: Option<Vec<Session>>,
 }
 
@@ -103,7 +101,10 @@ impl OrganizeView {
             folder,
             dest_edited: false,
             recurse: false,
+            in_place: false,
             copy_chat: true,
+            want_chat: false,
+            auto: false,
             accounts: Arc::default(),
             accounts_for: 0,
             preview: None,
@@ -117,6 +118,7 @@ impl OrganizeView {
         self.source = Source::Folder;
         self.folder = path.to_string_lossy().into_owned();
         self.dest_edited = false;
+        self.auto = true;
         self.sync_dest();
     }
 
@@ -125,17 +127,17 @@ impl OrganizeView {
         self.preview = Some(Preview::new(plan));
     }
 
-    pub fn cancel(&self) {
+    /// 退出程序前调用。
+    pub fn finish(&self) {
         if let Some(t) = &self.task {
-            t.progress.cancel.store(true, Relaxed);
-            // 正在移动的那个文件必须做完，否则可能留下半个复制件。
-            for _ in 0..500 {
-                if t.result.lock().is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            t.finish();
         }
+    }
+
+    /// 首页的“整理聊天文件”：选中第一个聊天账号。
+    pub fn select_chat(&mut self) {
+        self.want_chat = true;
+        self.auto = true;
     }
 
     fn sync_dest(&mut self) {
@@ -157,30 +159,15 @@ impl OrganizeView {
         total: usize,
         work: impl FnOnce(&Progress) -> Done + Send + 'static,
     ) {
-        let progress = Arc::new(Progress::default());
-        let result = Arc::new(Mutex::new(None));
-        self.task = Some(Task {
-            label,
-            progress: progress.clone(),
-            total,
-            result: result.clone(),
-        });
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            // 即使内部出错也要给出结果，否则界面会一直显示“进行中”。
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&progress)))
-                .unwrap_or_else(|_| Done::Planned(Err("内部错误，操作没有完成".into())));
-            *result.lock() = Some(done);
-            ctx.request_repaint();
-        });
+        self.task = Some(Task::spawn(&self.ctx, label, total, work));
     }
 
     /// 返回 true 表示磁盘上的文件有变动。
     fn collect(&mut self, env: &mut Env<'_>) -> bool {
-        let Some(done) = self.task.as_ref().and_then(|t| t.result.lock().take()) else {
+        let Some(done) = Task::take(&mut self.task) else {
             return false;
         };
-        self.task = None;
+        let done = done.unwrap_or_else(|| Done::Planned(Err("内部错误，操作没有完成".into())));
         match done {
             Done::Planned(Ok(plan)) => {
                 self.preview = Some(Preview::new(plan));
@@ -190,8 +177,7 @@ impl OrganizeView {
                 env.actions.push(Action::Error(e));
                 false
             }
-            Done::Executed(Ok(o), copy) => {
-                let verb = if copy { "复制" } else { "移动" };
+            Done::Executed(Ok(o), verb) => {
                 let mut text = format!(
                     "已{verb} {} 项，共 {}",
                     format::count(o.moved),
@@ -242,12 +228,7 @@ impl OrganizeView {
         self.accounts_for = stamp;
         let (slot, shared, ctx) = (self.accounts.clone(), env.shared.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let mut bases = chat::locate(&shared.index.read());
-            for d in chat::default_locations() {
-                if !bases.iter().any(|b| platform::same_path(b, &d)) {
-                    bases.push(d);
-                }
-            }
+            let bases = chat::all_bases(&shared.index.read());
             *slot.lock() = Some(chat::accounts(&bases));
             ctx.request_repaint();
         });
@@ -296,17 +277,20 @@ impl OrganizeView {
                 ui.set_max_width(ui.available_width() - 12.0);
                 self.source_section(ui);
                 ui.add_space(10.0);
-                Self::method_section(ui, env, matches!(self.source, Source::Chat(_)));
-                ui.add_space(10.0);
-                self.dest_section(ui);
-                ui.add_space(10.0);
-                Self::rules_section(ui, env);
+                self.method_section(ui, env);
+                if !self.renaming() {
+                    ui.add_space(10.0);
+                    self.dest_section(ui);
+                    ui.add_space(10.0);
+                    Self::rules_section(ui, env);
+                }
             });
         if *env.config != before {
             self.preview = None;
             env.actions.push(Action::SaveConfig);
         }
-        if start {
+        if start || (self.auto && !busy && !self.want_chat) {
+            self.auto = false;
             self.start(env);
         }
     }
@@ -330,6 +314,14 @@ impl OrganizeView {
             }
         });
         let accounts = self.accounts.lock().clone();
+        if self.want_chat
+            && let Some(list) = &accounts
+        {
+            self.want_chat = false;
+            if !list.is_empty() && self.source == Source::Folder {
+                self.source = Source::Chat(0);
+            }
+        }
         match &accounts {
             None => {
                 ui.weak("正在查找聊天软件的文件…");
@@ -399,34 +391,65 @@ impl OrganizeView {
         }
     }
 
-    fn method_section(ui: &mut Ui, env: &mut Env<'_>, chat: bool) {
+    fn renaming(&self) -> bool {
+        self.in_place && self.source == Source::Folder
+    }
+
+    fn method_section(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
         let p = &mut env.config.organize;
-        ui.label(theme::title("分类方式", 15.0));
-        ui.checkbox(&mut p.rules_only, "只整理符合下方规则的文件");
-        ui.add_enabled_ui(!p.rules_only, |ui| {
+        let chat = self.source != Source::Folder;
+        ui.label(theme::title("整理方式", 15.0));
+        if !chat {
+            let before = self.in_place;
+            ui.horizontal(|ui| {
+                if chip(ui, !self.in_place, "分类放进文件夹", None).clicked() {
+                    self.in_place = false;
+                }
+                if chip(ui, self.in_place, "只规范文件名，不移动", None).clicked() {
+                    self.in_place = true;
+                }
+            });
+            if self.in_place != before {
+                self.preview = None;
+                if self.in_place && p.naming == Naming::Keep {
+                    p.naming = Naming::Clean;
+                }
+            }
+        }
+        let renaming = self.renaming();
+        if !renaming {
             let current = PRESETS
                 .iter()
                 .find(|(_, t)| *t == p.template)
                 .map_or("自定义", |(name, _)| *name);
-            ComboBox::from_id_salt("preset")
-                .selected_text(current)
-                .width(ui.available_width() - 8.0)
-                .show_ui(ui, |ui| {
-                    for (name, t) in PRESETS {
-                        ui.selectable_value(&mut p.template, (*t).to_owned(), *name);
-                    }
-                });
-            ui.add(TextEdit::singleline(&mut p.template).desired_width(f32::INFINITY))
-                .on_hover_ui(variables_help);
-        });
+            ui.add_enabled_ui(!p.rules_only, |ui| {
+                ComboBox::from_id_salt("preset")
+                    .selected_text(current)
+                    .width(ui.available_width() - 8.0)
+                    .show_ui(ui, |ui| {
+                        for (name, t) in PRESETS {
+                            ui.selectable_value(&mut p.template, (*t).to_owned(), *name);
+                        }
+                    });
+            });
+        }
         ComboBox::from_id_salt("naming")
             .selected_text(naming_label(p.naming))
             .width(ui.available_width() - 8.0)
             .show_ui(ui, |ui| {
                 for n in [Naming::Clean, Naming::Dated, Naming::Keep] {
-                    ui.selectable_value(&mut p.naming, n, naming_label(n));
+                    if !(renaming && n == Naming::Keep) {
+                        ui.selectable_value(&mut p.naming, n, naming_label(n));
+                    }
                 }
             });
+        ui.checkbox(&mut p.content, "看不出内容的文件，打开看一眼再判断").on_hover_text(
+            "文档读取开头的标题，例如把乱码名字的 PDF 认出来是发票还是合同；照片读取拍摄时间。\n\
+             支持 docx、xlsx、pptx、pdf、txt。只在本机读取，不会上传。",
+        );
+        if renaming {
+            return;
+        }
         ui.checkbox(&mut p.dedup, "内容相同的文件只保留一份").on_hover_text(
             "逐字节比较内容，不只看名字。\n移动时，多余的会集中到“重复文件”文件夹，不会直接删除。",
         );
@@ -436,9 +459,19 @@ impl OrganizeView {
                     "已安装的软件不会移动。\n有快捷方式指向的软件会列出来，但默认不勾选。",
                 );
         }
-        if cfg!(windows) {
-            ui.checkbox(&mut p.icons, "给分类文件夹换上对应的图标");
-        }
+        CollapsingHeader::new("更多选项")
+            .id_salt("more")
+            .show(ui, |ui| {
+                ui.checkbox(&mut p.rules_only, "只整理符合名称规则的文件，其余不动");
+                if cfg!(windows) {
+                    ui.checkbox(&mut p.icons, "给分类文件夹换上对应的图标");
+                }
+                ui.add_enabled_ui(!p.rules_only, |ui| {
+                    ui.label("文件夹结构");
+                    ui.add(TextEdit::singleline(&mut p.template).desired_width(f32::INFINITY))
+                        .on_hover_ui(variables_help);
+                });
+            });
     }
 
     fn dest_section(&mut self, ui: &mut Ui) {
@@ -547,8 +580,10 @@ impl OrganizeView {
             dedup: prefs.dedup,
             software: None,
             icons: prefs.icons,
+            content: prefs.content,
+            in_place: self.in_place && !chat,
         };
-        let software = prefs.software && !chat;
+        let software = prefs.software && !chat && !self.renaming();
         self.result = None;
         self.preview = None;
         self.spawn("正在分析文件", 0, move |progress| {
@@ -563,27 +598,7 @@ impl OrganizeView {
 
     fn main(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
         if let Some(t) = &self.task {
-            let n = t.progress.items.load(Relaxed) as usize;
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.35);
-                if t.total > 0 {
-                    ui.label(format!(
-                        "{}　{} / {}",
-                        t.label,
-                        format::count(n),
-                        format::count(t.total)
-                    ));
-                    ui.add(ProgressBar::new(n as f32 / t.total as f32).desired_width(320.0));
-                } else {
-                    ui.add(Spinner::new().size(24.0));
-                    ui.label(t.label);
-                }
-                ui.add_space(8.0);
-                if ui.button("取消").clicked() {
-                    t.progress.cancel.store(true, Relaxed);
-                }
-            });
-            ui.request_repaint_after(std::time::Duration::from_millis(100));
+            t.show(ui);
             return;
         }
         if self.preview.is_some() {
@@ -611,18 +626,32 @@ impl OrganizeView {
         let Some(pv) = &mut self.preview else { return };
         let chosen = pv.plan.moves.iter().filter(|m| m.enabled);
         let (count, bytes) = chosen.fold((0, 0), |(n, b), m| (n + 1, b + m.size));
-        let verb = if pv.plan.copy { "复制" } else { "移动" };
-
-        ui.label(theme::title(
-            format!("整理到 {}", pv.plan.dest.display()),
-            15.0,
-        ));
+        let renaming = pv.plan.in_place_only;
+        let verb = match (renaming, pv.plan.copy) {
+            (true, _) => "改名",
+            (_, true) => "复制",
+            _ => "移动",
+        };
+        let heading = if renaming {
+            "规范文件名，文件留在原来的文件夹".to_owned()
+        } else {
+            format!("整理到 {}", pv.plan.dest.display())
+        };
+        ui.label(theme::title(heading, 15.0));
         let mut notes = Vec::new();
         for (n, text) in [
-            (pv.plan.in_place, "已经整理过"),
+            (pv.plan.by_content, "按内容里的标题识别"),
+            (
+                pv.plan.in_place,
+                if renaming {
+                    "名字已经规范"
+                } else {
+                    "已经整理过"
+                },
+            ),
             (pv.plan.duplicates, "内容重复"),
             (pv.plan.unmatched, "不符合规则"),
-            (pv.plan.ignored, "缩略图、快捷方式、临时文件等不处理"),
+            (pv.plan.ignored, "程序、快捷方式、临时文件等不处理"),
             (pv.plan.encrypted, "微信加密的聊天图片，无法直接整理"),
         ] {
             if n > 0 {
@@ -633,7 +662,15 @@ impl OrganizeView {
             ui.weak(notes.join("　"));
         }
         if pv.plan.moves.is_empty() && pv.plan.kept.is_empty() {
-            empty_state(ui, "没有需要整理的文件", "都已经在合适的位置了");
+            empty_state(
+                ui,
+                "没有需要整理的文件",
+                if renaming {
+                    "文件名都已经规范了"
+                } else {
+                    "都已经在合适的位置了"
+                },
+            );
             return;
         }
 
@@ -658,11 +695,14 @@ impl OrganizeView {
             self.preview = None;
         } else if run {
             let plan = self.preview.take().unwrap().plan;
-            let copy = plan.copy;
-            let label = if copy { "正在复制" } else { "正在移动" };
+            let label = match verb {
+                "复制" => "正在复制",
+                "改名" => "正在改名",
+                _ => "正在移动",
+            };
             self.spawn(label, count, move |progress| {
                 let r = organize::execute(&plan, progress, &history_dir());
-                Done::Executed(r.map_err(|e| e.to_string()), copy)
+                Done::Executed(r.map_err(|e| e.to_string()), verb)
             });
         }
     }
@@ -695,7 +735,11 @@ impl OrganizeView {
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            let verb = if s.copy { "复制" } else { "移动" };
+                            let verb = match (s.renamed, s.copy) {
+                                (true, _) => "改名",
+                                (_, true) => "复制",
+                                _ => "移动",
+                            };
                             ui.label(format!(
                                 "{}　{verb} {} 项",
                                 s.time.format("%Y-%m-%d %H:%M"),
@@ -703,7 +747,12 @@ impl OrganizeView {
                             ));
                             ui.add(
                                 Label::new(
-                                    RichText::new(format!("到 {}", s.dest.display())).weak(),
+                                    RichText::new(if s.renamed {
+                                        s.dest.display().to_string()
+                                    } else {
+                                        format!("到 {}", s.dest.display())
+                                    })
+                                    .weak(),
                                 )
                                 .truncate(),
                             );
@@ -907,30 +956,6 @@ fn row_key(row: Row) -> (u8, usize) {
         Row::KeptHeader => (2, 0),
         Row::Kept(i) => (3, i),
     }
-}
-
-fn disclosure(ui: &mut Ui, open: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    let c = rect.center();
-    let points = if open {
-        vec![
-            c + vec2(-4.0, -2.0),
-            c + vec2(4.0, -2.0),
-            c + vec2(0.0, 3.0),
-        ]
-    } else {
-        vec![
-            c + vec2(-2.0, -4.0),
-            c + vec2(3.0, 0.0),
-            c + vec2(-2.0, 4.0),
-        ]
-    };
-    let color = ui.visuals().weak_text_color();
-    ui.painter().add(egui::Shape::convex_polygon(
-        points,
-        color,
-        egui::Stroke::NONE,
-    ));
 }
 
 fn naming_label(n: Naming) -> &'static str {

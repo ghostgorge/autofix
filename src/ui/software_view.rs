@@ -307,7 +307,12 @@ impl SoftwareView {
             if !it.detail.is_empty() {
                 ui.weak(&it.detail);
             }
-            if it.kind == Kind::Installed
+            if let Some(command) = &it.uninstall {
+                if ui.button("卸载…").clicked() {
+                    env.actions
+                        .push(Action::Uninstall(it.name.clone(), command.clone()));
+                }
+            } else if it.kind == Kind::Installed
                 && cfg!(windows)
                 && ui.button("打开“已安装的应用”").clicked()
             {

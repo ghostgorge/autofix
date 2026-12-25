@@ -4,6 +4,7 @@
 //! 数据库和缓存。这里只挑出真正存放用户文件的子文件夹，其余一概不碰。
 
 use crate::index::{Id, Index, flag};
+use crate::naming::FileDate;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,65 @@ const APPS: &[App] = &[
         content: &["FileRecv", "nt_qq/nt_data/File", "nt_qq/nt_data/Video"],
     },
 ];
+
+/// 各聊天软件的程序名，清理前需要先退出。
+pub const PROGRAMS: &[&str] = &["weixin.exe", "wechat.exe", "wxwork.exe", "qq.exe"];
+
+/// 账号文件夹下由软件自己生成、删掉会重新生成的缓存。
+const CACHES: &[(&str, &[&str])] = &[
+    ("xwechat_files", &["cache", "temp"]),
+    ("wechat files", &["FileStorage/Cache", "FileStorage/Temp"]),
+];
+
+pub fn caches(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for base in bases {
+        let name = base
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let Some((_, subs)) = CACHES.iter().find(|(b, _)| *b == name) else {
+            continue;
+        };
+        for account in fs::read_dir(base).into_iter().flatten().flatten() {
+            let dirs = subs
+                .iter()
+                .map(|s| account.path().join(s))
+                .filter(|p| p.is_dir());
+            out.extend(dirs);
+        }
+    }
+    out
+}
+
+/// 索引和默认位置里能找到的全部数据目录。
+pub fn all_bases(ix: &Index) -> Vec<PathBuf> {
+    let mut bases = locate(ix);
+    for d in default_locations() {
+        if !bases.iter().any(|b| crate::platform::same_path(b, &d)) {
+            bases.push(d);
+        }
+    }
+    bases
+}
+
+/// 聊天软件按月份存放文件，文件夹名就是收到的月份。换过电脑或迁移过记录后，文件自身的
+/// 修改时间会变，与文件夹不一致时以文件夹为准。
+pub fn received(path: &Path, mtime: u32) -> Option<FileDate> {
+    let own = FileDate::from_mtime(mtime);
+    let folder = path
+        .ancestors()
+        .skip(1)
+        .take(6)
+        .filter_map(|p| p.file_name()?.to_str())
+        .find_map(FileDate::from_month_folder);
+    match (own, folder) {
+        (Some(a), Some(b)) if (a.year, a.month) == (b.year, b.month) => Some(a),
+        (_, Some(b)) => Some(b),
+        (own, None) => own,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
