@@ -28,6 +28,8 @@ jobs:
           restore-keys: windows-
       - name: 测试
         run: cargo test --release
+      - name: 在系统盘上核对极速模式
+        run: cargo test --release --test live_volume -- --ignored --nocapture
       - name: 编译
         run: cargo build --release
       - name: 启动检查
