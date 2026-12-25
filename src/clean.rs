@@ -11,7 +11,7 @@ use crate::chat;
 use crate::dedup;
 use crate::index::{Entry, Id, Index, flag};
 use crate::naming::{self, FileDate};
-use crate::platform::{self, DirGuard, is_reparse, is_within, real_path, same_path};
+use crate::platform::{self, DirGuard, is_reparse, is_within, real_path};
 use crate::scan::Progress;
 use crate::software::{self, Environment};
 use anyhow::Result;
@@ -497,44 +497,32 @@ impl Context {
                 dirs.into_iter().map(|d| d.join(part)).collect()
             };
         }
+        // 临时文件夹的位置可以由用户指定，名字不像临时文件夹的不清理。
+        if pattern == "TEMP" {
+            dirs.retain(|d| {
+                let text = d.to_string_lossy().to_lowercase();
+                text.contains("temp") || text.contains("tmp")
+            });
+        }
         dirs.retain(|d| d.is_dir());
         dirs.iter().filter_map(|d| self.vet(d)).collect()
     }
 
-    /// 确认一个位置可以整个清空，返回它的真实路径。环境变量可能被改成奇怪的值，文件夹也可能
-    /// 是指向别处的链接，所以要用真实路径再检查一遍。
+    /// 确认一个位置可以整个清空，返回它的真实路径。环境变量可能被改成奇怪的值；文件夹也可能被
+    /// 换成指向别处的链接，以管理员身份删除时会误伤别人的文件，所以路径里有任何链接都不清理。
     fn vet(&self, dir: &Path) -> Option<PathBuf> {
+        let linked = |d: &Path| fs::symlink_metadata(d).map_or(true, |m| is_reparse(&m));
+        if dir.ancestors().any(linked) {
+            return None;
+        }
+        // 这一步只会还原短文件名和大小写。
         let real = real_path(dir)?;
         real.parent()?;
         let resolved = |p: &PathBuf| real_path(p).unwrap_or_else(|| p.clone());
         // 重要文件夹本身或它的上级，绝不能清空。
         let vital = self.vars.iter().filter(|(k, _)| *k != "TEMP").map(|v| v.1);
-        if vital
-            .chain(&self.personal)
-            .any(|v| is_within(&resolved(v), &real))
-        {
-            return None;
-        }
-        // 被链接到了别处：允许搬到其他磁盘的缓存，但不能指进系统、软件或个人文件夹。
-        let moved = !same_path(&real, dir);
-        let system = [
-            "SystemRoot",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramData",
-        ];
-        let home = self.vars.get("USERPROFILE").map(&resolved);
-        let forbidden = system
-            .iter()
-            .filter_map(|v| self.vars.get(*v))
-            .chain(
-                self.personal
-                    .iter()
-                    .filter(|p| home.as_ref() != Some(&resolved(p))),
-            )
-            .map(resolved)
-            .any(|p| is_within(&real, &p) && !is_within(dir, &p));
-        (!(moved && forbidden)).then_some(real)
+        let vital = vital.chain(&self.personal);
+        (!vital.map(resolved).any(|v| is_within(&v, &real))).then_some(real)
     }
 }
 
@@ -1125,25 +1113,20 @@ fn unchanged(f: &Found) -> bool {
     })
 }
 
-/// 从 `base` 到当前文件夹，逐层打开并占住，保证路径不会在中途被换成链接。
+/// 从盘根到当前文件夹，逐层打开并占住，保证路径不会在中途被换成链接。
 #[derive(Default)]
 struct Chain(Vec<(PathBuf, DirGuard)>);
 
 impl Chain {
-    fn enter(&mut self, base: &Path, dir: &Path) -> io::Result<()> {
+    fn enter(&mut self, dir: &Path) -> io::Result<()> {
         while self.0.last().is_some_and(|(p, _)| !dir.starts_with(p)) {
             self.0.pop();
         }
-        let mut todo = Vec::new();
-        for d in dir.ancestors() {
-            if self.0.last().is_some_and(|(p, _)| p == d) {
-                break;
-            }
-            todo.push(d);
-            if d == base {
-                break;
-            }
-        }
+        let held = self.0.last().map(|(p, _)| p.clone());
+        let todo: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|d| held.as_deref() != Some(*d))
+            .collect();
         for d in todo.into_iter().rev() {
             self.0.push((d.to_owned(), DirGuard::open(d)?));
         }
@@ -1172,13 +1155,15 @@ fn delete(item: &Item, progress: &Progress, out: &mut Outcome) {
             return;
         }
         progress.items.fetch_add(1, Relaxed);
-        let (Some(dir), Some(base)) = (f.path.parent(), item.bases.get(f.tag as usize)) else {
+        let Some(dir) = f.path.parent() else { continue };
+        // 只删除扫描时审核过的位置里面的文件。
+        if !item.bases.iter().any(|b| dir.starts_with(b)) {
             continue;
-        };
+        }
         if bad.as_deref() == Some(dir) {
             continue;
         }
-        if let Err(e) = chain.enter(base, dir) {
+        if let Err(e) = chain.enter(dir) {
             note_error(out, dir, &e);
             bad = Some(dir.to_owned());
             continue;
@@ -1211,8 +1196,8 @@ fn delete(item: &Item, progress: &Progress, out: &mut Outcome) {
     }
     // 由深到浅删除空出来的文件夹。里面还有东西时系统会拒绝，正合适。
     for f in dirs.into_iter().rev() {
-        if let (Some(dir), Some(base)) = (f.path.parent(), item.bases.get(f.tag as usize))
-            && chain.enter(base, dir).is_ok()
+        if let Some(dir) = f.path.parent()
+            && chain.enter(dir).is_ok()
         {
             let _ = fs::remove_dir(&f.path);
         }
@@ -1323,6 +1308,10 @@ pub fn execute(items: &[Item], progress: &Progress) -> Outcome {
             Way::Trash => trash(&chosen(), progress, &mut out),
             Way::RemoveDir => {
                 for f in chosen() {
+                    if !unchanged(f) {
+                        out.changed += f.path.symlink_metadata().is_ok() as u64;
+                        continue;
+                    }
                     match remove_empty(&f.path) {
                         Ok(true) => out.deleted += 1,
                         Ok(false) => out.changed += 1,
@@ -1577,11 +1566,25 @@ mod tests {
         let root = t.path();
         put(root, "home/Documents/thesis.docx", "x");
         put(root, "Windows/System32/a.dll", "x");
-        for bad in ["home", ".", "Windows", "Local"] {
+        for bad in ["home", "", "Windows", "Local", "home/Documents"] {
             let mut ctx = context(root, 5);
             ctx.vars.insert("TEMP".into(), root.join(bad));
-            assert!(ctx.expand("TEMP").is_empty(), "{bad}");
+            assert!(ctx.vet(&root.join("Temp")).is_some());
+            let refused = ctx.vet(&root.join(bad)).is_none();
+            assert_eq!(refused, bad != "home/Documents", "{bad}");
         }
+        // 位置本身没有问题，但名字不像临时文件夹。
+        let ctx = |temp: &str| {
+            let mut c = context(root, 5);
+            c.vars.insert("TEMP".into(), PathBuf::from(temp));
+            c.expand("TEMP").len()
+        };
+        let usr = if cfg!(windows) {
+            "C:\\Program Files"
+        } else {
+            "/usr/share"
+        };
+        assert_eq!(ctx(usr), 0);
     }
 
     #[cfg(unix)]
@@ -1596,7 +1599,8 @@ mod tests {
         symlink(root.join("home/Documents"), root.join("Temp/link")).unwrap();
         // 整个缓存位置被换成指向个人文件夹的链接。
         symlink(root.join("home"), root.join("Local/CrashDumps")).unwrap();
-        symlink(root.join("Windows"), root.join("Local/D3DSCache")).unwrap();
+        symlink(root.join("other"), root.join("Local/D3DSCache")).unwrap();
+        put(root, "other/project/main.rs", "x");
         put(root, "Windows/System32/a.dll", "x");
         let items = run(&ctx, root);
         assert!(get(&items, "reports").is_none() && get(&items, "shaders").is_none());

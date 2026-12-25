@@ -114,7 +114,18 @@ pub fn reveal(path: &Path) -> Result<(), String> {
 }
 
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
-    trash::delete_all(paths).map_err(|e| format!("移到回收站失败：{e}"))
+    trash::delete_all(paths).map_err(|e| {
+        let e = e.to_string();
+        // 放不进回收站时，文件会留在原处，不会被直接删除。
+        if e.contains("too large") {
+            "比回收站的容量还大，仍在原处。确定不要的话，请在资源管理器里按 Shift+Delete 删除"
+                .into()
+        } else if e.contains("not available on this drive") || e.contains("could not be found") {
+            "这个磁盘没有回收站，文件仍在原处".into()
+        } else {
+            format!("移到回收站失败：{e}")
+        }
+    })
 }
 
 pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
