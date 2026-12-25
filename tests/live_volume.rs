@@ -46,8 +46,12 @@ fn fast_mode_matches_directory_walk() {
             total += 1;
             let path = walked.path_string(id);
             let found = fast.lookup(Path::new(&path)).map(|i| fast.get(i));
-            let same =
-                found.is_some_and(|f| f.is_dir() == e.is_dir() && (e.is_dir() || f.size == e.size));
+            // 正在写入的文件，目录里登记的大小会滞后，以打开文件得到的大小为准。
+            let real_size = || std::fs::metadata(&path).map_or(e.size, |m| m.len());
+            let same = found.is_some_and(|f| {
+                f.is_dir() == e.is_dir()
+                    && (e.is_dir() || f.size == e.size || f.size == real_size())
+            });
             if !same {
                 wrong += 1;
                 if wrong <= 20 {
