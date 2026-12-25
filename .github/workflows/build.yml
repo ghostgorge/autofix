@@ -31,12 +31,15 @@ jobs:
       - name: 在系统盘上核对极速模式
         run: cargo test --release --test live_volume -- --ignored --nocapture
       - name: 在真实系统上执行清理
-        run: cargo test --release --test live_clean -- --ignored --nocapture --test-threads 1
+        run: cargo test --release --test live_clean -- --ignored --nocapture --test-threads 1 --skip everything
       - name: 编译
         run: cargo build --release
       - name: 启动检查
         shell: pwsh
         run: ./scripts/smoke-test.ps1 target/release/autofix.exe screenshots
+      # 放在最后：清理的是整台机器。
+      - name: 完整执行一键清理
+        run: cargo test --release --test live_clean -- --ignored --nocapture everything
       - uses: actions/upload-artifact@v4
         if: always()
         with:

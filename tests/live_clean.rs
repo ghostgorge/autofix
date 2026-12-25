@@ -38,7 +38,10 @@ fn junction(link: &Path, target: &Path) {
 fn temp_files_are_cleaned_safely() {
     // CI 的 TEMP 可能是短文件名（RUNNER~1），正好检查真实路径的处理。
     let mine = std::env::temp_dir().join("autofix-live-test");
-    let outside = std::env::current_dir().unwrap().join("target/live-clean");
+    let outside = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("live-clean");
     let _ = fs::remove_dir_all(&mine);
     let _ = fs::remove_dir_all(&outside);
     let stale = old(&mine.join("a/b/旧文件.tmp"), "12345");
@@ -102,7 +105,10 @@ fn temp_files_are_cleaned_safely() {
 #[test]
 #[ignore = "会往回收站里放一个文件"]
 fn recycle_bin_and_guards() {
-    let dir = std::env::current_dir().unwrap().join("target/live-bin");
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("live-bin");
     let file = old(&dir.join("sub/删掉我.txt"), "0123456789");
     let before = platform::recycle_bin().expect("读不到回收站");
     platform::move_to_trash(&[file.clone()]).unwrap();
@@ -149,4 +155,56 @@ fn context_menu_can_be_added_and_removed() {
     assert!(keys.iter().all(|k| key(k).is_none()));
     // 重复移除也不出错。
     platform::set_context_menu(false).unwrap();
+}
+
+/// 完整执行一次“一键清理”。只在用完就销毁的 CI 机器上运行。
+#[test]
+#[ignore = "会清理整台电脑"]
+fn everything_marked_safe() {
+    if std::env::var_os("CI").is_none() {
+        println!("不在 CI 上，跳过");
+        return;
+    }
+    let ctx = Context::current(Vec::new());
+    let index = RwLock::new(Index::new());
+    let system = platform::environment();
+    let start = std::time::Instant::now();
+    let items = clean::scan(&ctx, &index, &system, &Progress::default());
+    println!("扫描用时 {:?}", start.elapsed());
+    let allowed = [
+        r"\temp\",
+        r"\softwaredistribution\download\",
+        r"\windows\wer\",
+        r"\crashdumps\",
+        r"\windows\logs\",
+        r"cache",
+    ];
+    for i in &items {
+        println!(
+            "{}　全部 {:?}　勾选 {:?}　{:?}",
+            i.name,
+            i.total(),
+            i.chosen(),
+            i.blocked
+        );
+        for f in i.found.iter().filter(|f| f.on) {
+            let path = f.path.to_string_lossy().to_lowercase();
+            assert!(allowed.iter().any(|a| path.contains(a)), "不该清理 {path}");
+        }
+    }
+    let start = std::time::Instant::now();
+    let out = clean::execute(&items, &Progress::default());
+    println!(
+        "清理用时 {:?}，删除 {} 个，{} 字节，占用 {}，变化 {}",
+        start.elapsed(),
+        out.deleted,
+        out.deleted_bytes,
+        out.busy,
+        out.changed
+    );
+    for (p, why) in out.failed.iter().take(20) {
+        println!("  {why}　{}", p.display());
+    }
+    assert_eq!(out.trashed, 0);
+    assert!(out.failed.is_empty());
 }

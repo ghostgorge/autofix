@@ -281,6 +281,7 @@ fn skip_dir(ix: &Index, id: Id, path_known: Option<&Path>, env: &Environment) ->
 
 /// 盘点电脑上的软件：注册表里已安装的，加上索引中找到的绿色软件和安装包。
 pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
+    let shared = crate::platform::common_folders();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for r in &env.registered {
@@ -326,7 +327,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
         let children: Vec<Id> = ix.children(dir).collect();
         let is_root = ix.get(dir).parent == NONE;
         let listed = children.iter().map(|&c| (ix.name(c), ix.get(c).is_dir()));
-        if !is_root && !is_shared_folder(&path) && app_folder(listed) {
+        if !is_root && app_folder(listed) && !is_shared_folder(&shared, &path) {
             let installed = env
                 .registered
                 .iter()
@@ -388,6 +389,13 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
 /// 这些地方的文件由各自的程序管理，不能当成个人文件来清理。
 pub fn user_dirs(ix: &Index, env: &Environment) -> Vec<(Id, PathBuf)> {
     const MANAGED: &[&str] = &["steamapps", "xboxgames", "windowsapps", "perflogs"];
+    let key = |p: &Path| {
+        let text = p.to_string_lossy();
+        text.trim_end_matches(['/', '\\']).to_lowercase()
+    };
+    let installs = env.registered.iter().filter_map(|r| r.location.as_deref());
+    let installs: HashSet<String> = installs.map(key).collect();
+    let shared = crate::platform::common_folders();
     let mut out = Vec::new();
     let mut stack: Vec<(Id, PathBuf)> = ix
         .roots()
@@ -397,11 +405,9 @@ pub fn user_dirs(ix: &Index, env: &Environment) -> Vec<(Id, PathBuf)> {
     while let Some((dir, path)) = stack.pop() {
         let is_root = ix.get(dir).parent == NONE;
         let listed = ix.children(dir).map(|c| (ix.name(c), ix.get(c).is_dir()));
-        let installed = || {
-            let here = |r: &Registered| r.location.as_deref().is_some_and(|l| is_within(&path, l));
-            env.registered.iter().any(here)
-        };
-        if !is_root && !is_shared_folder(&path) && (app_folder(listed) || installed()) {
+        // 从盘根逐层往下走，安装位置的上级都经过了，所以只需比较是否正好相同。
+        let installed = installs.contains(&key(&path));
+        if !is_root && (installed || app_folder(listed)) && !is_shared_folder(&shared, &path) {
             continue;
         }
         for c in ix.children(dir) {
@@ -419,10 +425,9 @@ pub fn user_dirs(ix: &Index, env: &Environment) -> Vec<(Id, PathBuf)> {
 }
 
 /// 桌面、下载等公共文件夹里即使混有 dll 也不是一个软件。
-fn is_shared_folder(path: &Path) -> bool {
-    crate::platform::common_folders()
-        .iter()
-        .any(|(_, p)| crate::platform::same_path(p, path))
+fn is_shared_folder(shared: &[(&str, PathBuf)], path: &Path) -> bool {
+    let same = |p: &PathBuf| crate::platform::same_path(p, path);
+    shared.iter().any(|(_, p)| same(p))
 }
 
 /// 从快捷方式（.lnk）内容里取出目标路径。`ansi` 用来解码旧式的本地编码。
