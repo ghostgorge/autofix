@@ -1,0 +1,18 @@
+//! autofix 的核心：索引、搜索、空间图布局与文件整理。界面在 `ui` 模块。
+
+pub mod category;
+pub mod chat;
+pub mod config;
+pub mod dedup;
+pub mod engine;
+pub mod index;
+pub mod naming;
+pub mod ntfs;
+pub mod organize;
+pub mod platform;
+pub mod query;
+pub mod scan;
+pub mod search;
+pub mod software;
+pub mod treemap;
+pub mod ui;
