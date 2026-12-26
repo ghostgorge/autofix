@@ -108,6 +108,20 @@ pub fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
         .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20))
 }
 
+/// 表格会记住每列的宽度。窗口宽度明显变化时换一个编号，让各列重新按比例分配，
+/// 否则窗口缩小后右边的列会跑到外面。
+pub fn table_id(name: &'static str, width: f32) -> impl std::hash::Hash + std::fmt::Debug {
+    (name, (width / 80.0) as i32)
+}
+
+/// 对话框底部靠右的一排按钮。限定高度，内容变少时对话框才会跟着变矮。
+pub fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(8.0);
+    let size = vec2(ui.available_width(), 36.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, add);
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     if let Some(data) = system_fonts().iter().find_map(|p| std::fs::read(p).ok()) {

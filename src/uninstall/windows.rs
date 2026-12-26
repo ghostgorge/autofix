@@ -15,7 +15,8 @@ use windows::Management::Deployment::PackageManager;
 use windows::core::HSTRING;
 use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE,
+    CloseHandle, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
@@ -141,7 +142,7 @@ impl System for Windows {
     }
 
     fn delete_service(&self, name: &str) -> io::Result<()> {
-        unsafe {
+        let result = unsafe {
             let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
             if manager.is_null() {
                 return Err(io::Error::last_os_error());
@@ -164,6 +165,15 @@ impl System for Windows {
             }
             CloseServiceHandle(manager);
             result
+        };
+        match result {
+            // 从备份恢复后还没重启时，注册表里有登记，但系统还不认识这个服务。
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => self
+                .delete_key(&Key::new(
+                    Hive::Machine,
+                    format!(r"SYSTEM\CurrentControlSet\Services\{name}"),
+                )),
+            result => result,
         }
     }
 

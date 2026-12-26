@@ -398,8 +398,7 @@ impl App {
             if list.len() > 6 {
                 ui.weak(format!("……以及另外 {} 项", list.len() - 6));
             }
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::buttons(ui, |ui| {
                 let fill = ui.visuals().error_fg_color;
                 let text = RichText::new("移到回收站").color(theme::ink_on(fill));
                 yes = ui.add(Button::new(text).fill(fill)).clicked();

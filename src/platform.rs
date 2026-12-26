@@ -114,18 +114,31 @@ pub fn reveal(path: &Path) -> Result<(), String> {
 }
 
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
-    trash::delete_all(paths).map_err(|e| {
-        let e = e.to_string();
-        // 放不进回收站时，文件会留在原处，不会被直接删除。
-        if e.contains("too large") {
-            "比回收站的容量还大，仍在原处。确定不要的话，请在资源管理器里按 Shift+Delete 删除"
-                .into()
-        } else if e.contains("not available on this drive") || e.contains("could not be found") {
-            "这个磁盘没有回收站，文件仍在原处".into()
-        } else {
-            format!("移到回收站失败：{e}")
-        }
-    })
+    trash::delete_all(paths).map_err(|e| trash_error(&e))
+}
+
+/// 放不进回收站时，文件会留在原处，不会被直接删除。
+fn trash_error(e: &trash::Error) -> String {
+    let (code, text) = match e {
+        trash::Error::Os { code, description } => (*code as u32, description.clone()),
+        e => (0, e.to_string()),
+    };
+    let has = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
+    if has(&["too large"]) {
+        "比回收站的容量还大，仍在原处。确定不要的话，请在资源管理器里按 Shift+Delete 删除".into()
+    } else if has(&["not available on this drive", "could not be found"]) {
+        "这个磁盘没有回收站，文件仍在原处".into()
+    } else if code == 0x8007_0020 || has(&["in use by another process"]) {
+        "正在被其他程序使用，仍在原处。关闭相关程序后再试".into()
+    } else if code == 0x8007_0005 || has(&["access denied", "requires elevation"]) {
+        "没有权限移动它，仍在原处".into()
+    } else if has(&["too deep", "too long"]) {
+        "文件夹层数太多、路径太长，放不进回收站，仍在原处".into()
+    } else if code != 0 {
+        format!("没能移到回收站，仍在原处（错误代码 {code:#010X}）")
+    } else {
+        format!("没能移到回收站，仍在原处：{text}")
+    }
 }
 
 pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
@@ -1112,6 +1125,24 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_errors_are_readable() {
+        let os = |code: u32, text: &str| {
+            let description = format!("windows error: C:\\x: {text} ({code:#010x})");
+            trash_error(&trash::Error::Os {
+                code: code as i32,
+                description,
+            })
+        };
+        assert!(os(0x8027_0030, "the item is too large for the Recycle Bin").contains("容量"));
+        assert!(os(0x8027_0027, "the source is in use by another process").contains("其他程序"));
+        assert!(os(0x8007_0005, "拒绝访问。").contains("没有权限"));
+        assert_eq!(
+            os(0x8004_01e5, ""),
+            "没能移到回收站，仍在原处（错误代码 0x800401E5）"
+        );
+    }
     use std::fs;
 
     #[test]

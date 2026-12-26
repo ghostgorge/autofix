@@ -24,8 +24,11 @@ fn find(env: &Environment, name: &str) -> Option<Registered> {
 }
 
 fn wait(app: &Registered) {
+    finish(app, run::start(app, true).unwrap());
+}
+
+fn finish(app: &Registered, mut running: run::Running) {
     let begin = Instant::now();
-    let mut running = run::start(app, true).unwrap();
     while !running.finished() {
         assert!(begin.elapsed() < Duration::from_secs(240), "等不到卸载结束");
         std::thread::sleep(Duration::from_millis(150));
@@ -253,9 +256,44 @@ fn a_fake_program_is_removed_completely_and_can_be_restored() {
         .filter(|l| l.sure && l.thing.path().is_none());
     assert_eq!(entries.count(), 7, "恢复得不完整");
     let out = clean(back, &backups);
-    assert!(out.failed.iter().all(|f| f.0 == "AutofixSample"), "{out:?}");
+    assert!(out.failed.is_empty(), "{out:?}");
     fs::remove_dir_all(settings).unwrap();
     fs::remove_dir_all(backups).unwrap();
+}
+
+/// 当前用户的登记谁都能改写。以管理员身份运行时，它的卸载命令要换成桌面的身份去运行。
+#[test]
+#[ignore = "会创建并删除一个假的软件"]
+fn user_entries_run_without_our_privileges() {
+    let name = "Autofix Live User Sample";
+    let un = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{name}");
+    let k = windows_registry::CURRENT_USER.create(&un).unwrap();
+    k.set_string("DisplayName", name).unwrap();
+    let log = std::env::temp_dir().join("autofix-live-user.txt");
+    let log = log.display();
+    let command = format!(
+        r#""C:\Windows\System32\cmd.exe" /c whoami /groups /fo csv > "{log}" & reg delete "HKCU\{un}" /f"#
+    );
+    k.set_string("UninstallString", &command).unwrap();
+    let app = find(&platform::environment(), name).unwrap();
+    assert!(!app.trusted);
+    println!("autofix 是管理员身份：{}", platform::is_elevated());
+    match run::start(&app, false) {
+        // 没有桌面可以借用身份时宁可不运行。
+        Err(e) if e.contains("没有找到桌面") => {
+            println!("{e}");
+            assert!(uninstall::system().exists(app.key().unwrap()));
+            windows_registry::CURRENT_USER.remove_tree(&un).unwrap();
+            return;
+        }
+        Err(e) => panic!("{e}"),
+        Ok(running) => finish(&app, running),
+    }
+    let groups = std::fs::read(std::env::temp_dir().join("autofix-live-user.txt")).unwrap();
+    let groups = String::from_utf8_lossy(&groups);
+    let level = groups.lines().find(|l| l.contains("S-1-16-"));
+    println!("卸载命令的身份：{level:?}");
+    assert!(!uninstall::system().exists(app.key().unwrap()));
 }
 
 /// 对机器上的每个软件都试着查一遍残留（只看不动），确认勾选的内容不会波及别的软件。

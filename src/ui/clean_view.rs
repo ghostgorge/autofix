@@ -601,8 +601,7 @@ impl CleanView {
                 ui.label(l);
             }
             ui.weak("正在使用的文件会自动跳过。");
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::buttons(ui, |ui| {
                 if !lines.is_empty() {
                     yes = theme::primary(ui, true, "清理", 96.0).clicked();
                 }

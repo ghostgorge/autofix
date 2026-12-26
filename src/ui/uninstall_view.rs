@@ -522,7 +522,7 @@ impl UninstallView {
     fn table(&mut self, ui: &mut Ui, env: &mut Env<'_>, list: &[&Item]) {
         let width = ui.available_width();
         TableBuilder::new(ui)
-            .id_salt("uninstall-table")
+            .id_salt(theme::table_id("uninstall-table", width))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -777,7 +777,8 @@ impl UninstallView {
         let response = theme::dialog(ctx, "uninstall").show(ctx, |ui| {
             ui.set_max_width(480.0);
             if ask.force {
-                ui.label(theme::title(format!("强制删除{name}？"), 17.0));
+                let verb = if portable { "删除" } else { "强制删除" };
+                ui.label(theme::title(format!("{verb}{name}？"), 17.0));
                 if !portable {
                     ui.label(
                         "不运行它的卸载程序，直接找出它的文件和登记信息。适合卸载程序损坏或丢失的\
@@ -822,8 +823,7 @@ impl UninstallView {
                     }
                 });
             }
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::buttons(ui, |ui| {
                 let label = if ask.force {
                     "查找它的内容"
                 } else {

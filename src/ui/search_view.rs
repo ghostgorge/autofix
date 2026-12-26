@@ -290,6 +290,7 @@ impl SearchView {
         let rows = ids.len().min(MAX_ROWS);
         let width = ui.available_width();
         let mut table = TableBuilder::new(ui)
+            .id_salt(theme::table_id("search-table", width))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
