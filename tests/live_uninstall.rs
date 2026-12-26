@@ -122,7 +122,7 @@ fn a_fake_program_is_removed_completely_and_can_be_restored() {
             "/TN",
             r"AutofixLab\Sample",
             "/TR",
-            &format!("\\\"{exe_text}\\\" /daily"),
+            &format!("\"{exe_text}\" /daily"),
         ],
     );
     let program = format!("program={exe_text}");
@@ -292,7 +292,9 @@ fn nothing_shared_is_ever_marked_sure() {
             .as_deref()
             .and_then(|i| platform::icon(i, 32))
             .is_some() as u32;
+        let start = Instant::now();
         let case = look(app);
+        println!("  用时 {:?}", start.elapsed());
         for l in case.found.iter().filter(|l| l.sure) {
             if let Thing::Folder(p) = &l.thing {
                 for r in &env.registered {

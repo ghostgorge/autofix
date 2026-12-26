@@ -211,7 +211,8 @@ fn needs_admin(l: &Leftover) -> bool {
     }
 }
 
-fn start(ctx: &egui::Context, ask: Ask) -> Job {
+/// `earlier` 是之前已经找到、还没处理的残留，一起带到下一次的清单里。
+fn start(ctx: &egui::Context, ask: Ask, earlier: Vec<Case>) -> Job {
     let job = Job {
         apps: ask.apps,
         force: ask.force,
@@ -221,6 +222,7 @@ fn start(ctx: &egui::Context, ask: Ask) -> Job {
     };
     let (steps, go_on, stop) = (job.steps.clone(), job.go_on.clone(), job.stop.clone());
     let (apps, ctx, quiet, force) = (job.apps.clone(), ctx.clone(), ask.quiet, ask.force);
+    steps.lock().cases = earlier;
     std::thread::spawn(move || {
         let work = std::panic::AssertUnwindSafe(|| {
             let mut gone = Vec::new();
@@ -248,7 +250,13 @@ fn start(ctx: &egui::Context, ask: Ask) -> Job {
                 let env = platform::environment();
                 let sys = uninstall::system();
                 let cases = uninstall::scan(gone, &env, &sys, &Progress::default());
-                steps.lock().cases = cases;
+                let mut s = steps.lock();
+                // 重新查找过的，以新的结果为准。
+                let same =
+                    |a: &Registered, b: &Registered| a.origin == b.origin && a.name == b.name;
+                s.cases
+                    .retain(|old| !cases.iter().any(|c| same(&c.app, &old.app)));
+                s.cases.extend(cases);
             }
         });
         // 即使内部出错也要结束，否则界面会一直停在“正在卸载”。
@@ -352,8 +360,8 @@ impl UninstallView {
                     changed = true;
                     None
                 }
-                Choice::Force(i) => {
-                    self.ask(vec![apps[i].clone()], true);
+                Choice::Again { app, force: skip } => {
+                    self.ask(vec![apps[app].clone()], skip);
                     Some(Flow::Review {
                         apps,
                         fates,
@@ -514,6 +522,7 @@ impl UninstallView {
     fn table(&mut self, ui: &mut Ui, env: &mut Env<'_>, list: &[&Item]) {
         let width = ui.available_width();
         TableBuilder::new(ui)
+            .id_salt("uninstall-table")
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -779,6 +788,18 @@ impl UninstallView {
             } else {
                 ui.label(theme::title(format!("卸载{name}？"), 17.0));
                 ui.label("会打开它自带的卸载程序，完成后自动查找残留的文件和登记信息。");
+                let shared = ask
+                    .apps
+                    .iter()
+                    .find(|a| uninstall::names::is_shared_component(&a.name));
+                if let Some(a) = shared {
+                    let color = ui.visuals().warn_fg_color;
+                    let text = format!(
+                        "“{}”是很多软件共用的组件，卸载后别的软件可能打不开。不确定的话请保留。",
+                        a.name
+                    );
+                    ui.colored_label(color, text);
+                }
                 if ask.apps.iter().any(|a| a.quiet.is_some()) {
                     ui.checkbox(&mut ask.quiet, "支持自动卸载的，不再一步步询问");
                 }
@@ -814,7 +835,11 @@ impl UninstallView {
         });
         if yes {
             let ask = self.ask.take().unwrap();
-            self.flow = Some(Flow::Working(start(ctx, ask)));
+            let earlier = match self.flow.take() {
+                Some(Flow::Review { cases, .. }) => cases,
+                _ => Vec::new(),
+            };
+            self.flow = Some(Flow::Working(start(ctx, ask, earlier)));
         } else if close || response.should_close() {
             self.ask = None;
         }
@@ -895,8 +920,11 @@ enum Choice {
     Stay,
     Leave,
     Clean,
-    /// 对第几个软件改用强制删除。
-    Force(usize),
+    /// 对第几个软件再试一次，或者改用强制删除。
+    Again {
+        app: usize,
+        force: bool,
+    },
 }
 
 fn review(
@@ -916,9 +944,7 @@ fn review(
             let on = || cases.iter().flat_map(|c| &c.found).filter(|l| l.on);
             let (n, bytes) = (on().count(), on().map(|l| l.size).sum::<u64>());
             if !env.elevated && on().any(needs_admin) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("选中的有一部分要管理员权限才能清理，现在会跳过它们。");
-                });
+                ui.label("选中的有一部分要管理员权限才能清理，现在会跳过它们。");
             }
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
@@ -961,12 +987,19 @@ fn review(
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&app.name);
                 ui.label(why);
-                let offer = matches!(app.origin, Origin::Registry(_));
-                if offer
-                    && matches!(fate, Fate::Still | Fate::Failed(_))
-                    && ui.button("强制删除…").clicked()
-                {
-                    choice = Choice::Force(i);
+                if matches!(fate, Fate::Still | Fate::Failed(_)) {
+                    if ui.button("再试一次").clicked() {
+                        choice = Choice::Again {
+                            app: i,
+                            force: false,
+                        };
+                    }
+                    if app.key().is_some() && ui.button("强制删除…").clicked() {
+                        choice = Choice::Again {
+                            app: i,
+                            force: true,
+                        };
+                    }
                 }
             });
         }

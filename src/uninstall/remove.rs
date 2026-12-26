@@ -129,7 +129,13 @@ fn trash(path: &Path, rules: &Rules<'_>) -> Result<(), String> {
     {
         return Err(format!("{p} 正在运行，关闭后再试"));
     }
-    platform::move_to_trash(&[path.to_owned()])?;
+    platform::move_to_trash(&[path.to_owned()]).map_err(|e| {
+        if rules.is_locked_area(path) && !platform::is_elevated() {
+            "需要管理员权限".into()
+        } else {
+            e
+        }
+    })?;
     if path.symlink_metadata().is_ok() {
         return Err("里面有文件正在使用，关闭相关软件后再试".into());
     }

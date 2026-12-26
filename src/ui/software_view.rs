@@ -240,6 +240,7 @@ impl SoftwareView {
         let items = self.items.clone();
         let width = ui.available_width();
         TableBuilder::new(ui)
+            .id_salt("move-table")
             .striped(true)
             .resizable(true)
             .sense(Sense::click())

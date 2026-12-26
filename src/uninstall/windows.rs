@@ -342,6 +342,16 @@ pub fn store_apps() -> Vec<Registered> {
     list().unwrap_or_default()
 }
 
+/// 由商店更新、但属于系统的部分，卸载会影响 Windows 本身。
+const SYSTEM_PACKAGES: &[&str] = &[
+    "Microsoft.DesktopAppInstaller",
+    "Microsoft.MicrosoftEdge",
+    "Microsoft.SecHealthUI",
+    "Microsoft.StorePurchaseApp",
+    "Microsoft.WindowsStore",
+    "MicrosoftWindows.",
+];
+
 fn store_app(p: &Package) -> Option<Registered> {
     if p.IsFramework().ok()?
         || p.IsResourcePackage().unwrap_or(false)
@@ -351,6 +361,9 @@ fn store_app(p: &Package) -> Option<Registered> {
     }
     let id = p.Id().ok()?;
     let family = id.Name().ok()?.to_string();
+    if SYSTEM_PACKAGES.iter().any(|s| family.starts_with(s)) {
+        return None;
+    }
     let v = id.Version().ok()?;
     let shown = |s: windows::core::Result<HSTRING>| {
         let s = s.ok()?.to_string();

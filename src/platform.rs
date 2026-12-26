@@ -169,8 +169,13 @@ pub fn pick_save(name: &str) -> Option<PathBuf> {
         .set_title("保存清单")
         .add_filter("网页", &["html"])
         .add_filter("表格（Excel、WPS）", &["csv"])
-        .set_file_name(format!("{name}.html"))
-        .save_file();
+        .set_file_name(name)
+        .save_file()
+        // 没有写扩展名时按网页保存。
+        .map(|p| match p.extension() {
+            Some(_) => p,
+            None => p.with_extension("html"),
+        });
     #[cfg(not(windows))]
     {
         let _ = name;
@@ -847,6 +852,8 @@ mod imp {
                         && !p.iter().any(|c| c.eq_ignore_ascii_case("Package Cache"))
                 })
         });
+        // 去掉末尾多余的反斜杠。
+        let location = location.map(|l| l.components().collect::<PathBuf>());
         let msi = k.get_u32("WindowsInstaller").unwrap_or(0) == 1;
         let uninstall = some("UninstallString");
         // 由 Windows Installer 安装的，都能只显示进度、不问问题地卸载。
@@ -956,10 +963,36 @@ mod imp {
         };
         let mut registered = installed();
         registered.extend(uninstall::store_apps());
+        let shortcuts = shortcuts();
+        let program_dirs: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .into_iter()
+            .filter_map(dir)
+            .collect();
+        let shared: Vec<PathBuf> = ["ProgramData", "PUBLIC"]
+            .into_iter()
+            .filter_map(dir)
+            .collect();
+        for r in registered
+            .iter_mut()
+            .filter(|r| r.trusted && r.location.is_none())
+        {
+            // 没有登记位置的，看同名的快捷方式指向哪里。只相信给所有用户用的快捷方式，改写它们
+            // 要管理员权限。
+            let name = uninstall::names::core(&r.name);
+            let same = shortcuts.iter().find(|s| {
+                uninstall::names::core(&s.name) == name
+                    && shared.iter().any(|d| is_within(&s.file, d))
+                    && program_dirs.iter().any(|d| is_within(&s.target, d))
+            });
+            r.location = same.and_then(|s| Some(s.target.parent()?.to_owned()));
+            if r.installed.is_none() {
+                r.installed = r.location.as_deref().and_then(created);
+            }
+        }
         Environment {
             registered,
             holders: holders(),
-            shortcuts: shortcuts(),
+            shortcuts,
             windows: dir("SystemRoot"),
             install_dirs: [
                 "ProgramFiles",
@@ -972,10 +1005,7 @@ mod imp {
             .into_iter()
             .filter_map(dir)
             .collect(),
-            program_dirs: ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-                .into_iter()
-                .filter_map(dir)
-                .collect(),
+            program_dirs,
         }
     }
 }

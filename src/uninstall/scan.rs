@@ -6,6 +6,7 @@ use crate::category::{Category, extension};
 use crate::platform::{self, is_reparse, is_within};
 use crate::scan::Progress;
 use crate::software::{Environment, Origin, Registered};
+use chrono::NaiveDate;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -233,6 +234,11 @@ impl<'a> Rules<'a> {
         }) || path.iter().any(|c| c.eq_ignore_ascii_case("Start Menu")) && !starts_menu(path)
     }
 
+    /// 普通权限改不了的位置。
+    pub fn is_locked_area(&self, path: &Path) -> bool {
+        self.env.program_dirs.iter().any(|d| is_within(path, d))
+    }
+
     /// 在软件安装目录、软件数据目录或开始菜单里面。
     pub fn is_app_area(&self, path: &Path) -> bool {
         self.env.install_dirs.iter().any(|d| is_within(path, d))
@@ -249,28 +255,57 @@ pub fn is_plain(path: &Path) -> bool {
 struct Measure {
     size: u64,
     files: u64,
-    /// 看起来是用户自己的文件：办公文档、照片、视频。
+    /// 安装之后才出现或改过的文档、照片、数据库等，很可能是用户自己的。
     precious: u64,
 }
 
 fn is_precious(path: &Path, size: u64) -> bool {
+    /// 装着这些名字的文件夹里通常是用户的数据。
+    const DATA: &[&str] = &[
+        "backup",
+        "backups",
+        "data",
+        "database",
+        "databases",
+        "db",
+        "save",
+        "saved",
+        "savegames",
+        "saves",
+        "userdata",
+        "users",
+        "存档",
+        "数据",
+        "备份",
+    ];
+    const FILES: &[&str] = &[
+        "accdb", "bak", "db", "heic", "jpeg", "jpg", "kdbx", "ldf", "mdb", "mdf", "ost", "psd",
+        "pst", "sav", "sqlite", "sqlite3", "vdi", "vhd", "vhdx", "vmdk",
+    ];
+    const PLAIN: &[&str] = &[
+        "chm", "csv", "htm", "html", "json", "log", "md", "rtf", "txt", "xml",
+    ];
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let ext = extension(&name).unwrap_or("").to_lowercase();
+    let in_data = || {
+        let mut above = path.iter().rev().skip(1).take(4);
+        above.any(|c| DATA.contains(&c.to_string_lossy().to_lowercase().as_str()))
+    };
     match Category::of_name(&name) {
-        Category::Document => !matches!(
-            ext.as_str(),
-            "txt" | "md" | "log" | "htm" | "html" | "chm" | "rtf" | "xml" | "json" | "csv"
-        ),
-        // 软件自带的图标和素材都很小。
-        Category::Image => {
-            matches!(ext.as_str(), "jpg" | "jpeg" | "heic" | "psd") && size > 300_000
-        }
-        Category::Video => size > 1_000_000,
-        _ => false,
+        Category::Document if !PLAIN.contains(&ext.as_str()) => true,
+        Category::Video if size > 1_000_000 => true,
+        _ => FILES.contains(&ext.as_str()) || (size > 0 && ext != "log" && in_data()),
     }
 }
 
-fn measure(dir: &Path) -> Measure {
+fn day(time: std::io::Result<std::time::SystemTime>) -> Option<NaiveDate> {
+    let time = chrono::DateTime::<chrono::Local>::from(time.ok()?);
+    Some(time.date_naive())
+}
+
+/// `since` 是安装日期。软件自带的文档在安装时就有，不算用户的。
+fn measure(dir: &Path, since: Option<NaiveDate>) -> Measure {
+    let since = since.or_else(|| day(fs::metadata(dir).and_then(|m| m.created())));
     let mut out = Measure::default();
     let mut stack = vec![dir.to_owned()];
     while let Some(d) = stack.pop() {
@@ -281,7 +316,10 @@ fn measure(dir: &Path) -> Measure {
             } else if m.is_file() {
                 out.size += m.len();
                 out.files += 1;
-                out.precious += u64::from(is_precious(&e.path(), m.len()));
+                let newer = |t| day(t).is_some_and(|t| since.is_none_or(|s| t > s));
+                if (newer(m.modified()) || newer(m.created())) && is_precious(&e.path(), m.len()) {
+                    out.precious += 1;
+                }
             }
         }
     }
@@ -299,6 +337,7 @@ struct Scan<'a> {
     base: Option<PathBuf>,
     /// 安装位置确实是这个软件专用的。
     owned: bool,
+    installed: Option<NaiveDate>,
     out: Vec<Leftover>,
 }
 
@@ -333,10 +372,14 @@ impl Scan<'_> {
         let (mut sure, mut m) = (sure, Measure::default());
         match &thing {
             Thing::Folder(p) => {
-                m = measure(p);
-                if m.precious > 0 {
+                m = measure(p, self.installed);
+                // 只是名字相同的本来就不勾选，原因也已经说明了。
+                if m.precious > 0 && sure {
                     sure = false;
-                    why = format!("{why}。里面有 {} 个文档、照片或视频，先看一眼", m.precious);
+                    why = format!(
+                        "{why}。里面有 {} 个安装之后才有的文档、照片或数据，先看一眼",
+                        m.precious
+                    );
                 }
             }
             Thing::Key(k) if !removable(k) => return,
@@ -551,15 +594,13 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 登记的位置是“Foo\bin”“Foo\1.2.3”时，整个 Foo 才是它的文件夹。
+/// 登记的位置是“Foo\\bin”时，整个 Foo 才是它的文件夹。“Foo\\17”这样的版本号不往上找，
+/// 旁边可能是另一个版本，或者用户的数据。
 fn whole_folder(location: PathBuf, known: &[String]) -> PathBuf {
+    let own = names::folder_core(&location);
+    let part = names::is_generic(&own) && !names::is_version(&own);
     match location.parent() {
-        Some(p)
-            if names::is_generic(&names::folder_core(&location))
-                && known.contains(&names::folder_core(p)) =>
-        {
-            p.to_owned()
-        }
+        Some(p) if part && known.contains(&names::folder_core(p)) => p.to_owned(),
         _ => location,
     }
 }
@@ -592,6 +633,8 @@ fn leftovers(app: &Registered, env: &Environment, sys: &dyn System) -> Vec<Lefto
         let alike = |n: &String| own.len() > 3 && (n.contains(&own) || own.contains(n.as_str()));
         app.origin == Origin::Folder
             || known.contains(&own)
+            // “Foo\\17”
+            || names::is_version(&own) && known.contains(&above)
             || own != maker
                 && !names::is_generic(&own)
                 // `D:\Games` 这样的公用文件夹不算。安装目录里的每个文件夹都是某个软件专用的。
@@ -610,6 +653,7 @@ fn leftovers(app: &Registered, env: &Environment, sys: &dyn System) -> Vec<Lefto
         maker,
         base,
         owned,
+        installed: app.installed,
         out: Vec::new(),
     };
     let own = std::iter::once(app).chain(mine);
@@ -934,18 +978,35 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn documents_are_left_for_the_user_to_decide() {
+    fn user_data_is_left_for_the_user_to_decide() {
+        let sure = |file: &str, installed: Option<&str>| {
+            let mut pc = Pc::new();
+            let mut app = pc.app("Foo App", "", "Program Files/Foo App");
+            app.installed = installed.map(|d| d.parse().unwrap());
+            pc.file("Program Files/Foo App/x.exe");
+            pc.file(&format!("Program Files/Foo App/{file}"));
+            let got = pc.scan(&app);
+            got.contains(&"* 文件夹 Program Files/Foo App".to_owned())
+        };
+        let old = Some("2020-01-01");
+        assert!(sure("readme.txt", old) && sure("doc/index.html", old));
+        assert!(!sure("我的合同.docx", old));
+        assert!(!sure("17/data/base/1249", old));
+        assert!(!sure("saves/slot1.bin", old) && !sure("x.sqlite", old));
+        // 和软件同一天出现的，是它自带的。
+        assert!(sure("手册.pdf", None) && sure("data/pack.bin", None));
+    }
+
+    #[test]
+    fn version_folders_are_not_widened() {
         let mut pc = Pc::new();
-        let app = pc.app("Foo App", "", "Program Files/Foo App");
-        pc.file("Program Files/Foo App/x.exe");
+        let app = pc.app("Foo App 17", "", "Program Files/Foo App/17");
+        pc.file("Program Files/Foo App/17/x.exe");
+        pc.file("Program Files/Foo App/16/x.exe");
+        let got = pc.scan(&app);
         assert!(
-            pc.scan(&app)
-                .contains(&"* 文件夹 Program Files/Foo App".to_owned())
-        );
-        pc.file("Program Files/Foo App/我的合同.docx");
-        assert!(
-            pc.scan(&app)
-                .contains(&"  文件夹 Program Files/Foo App".to_owned())
+            got.contains(&"* 文件夹 Program Files/Foo App/17".to_owned()),
+            "{got:?}"
         );
     }
 

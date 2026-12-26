@@ -111,7 +111,7 @@ fn without_brackets(s: &str) -> String {
     out
 }
 
-fn is_version(word: &str) -> bool {
+pub fn is_version(word: &str) -> bool {
     let w = word.trim_start_matches(['v', 'V']);
     w.starts_with(|c: char| c.is_ascii_digit())
         && w.chars()
@@ -184,6 +184,26 @@ pub fn of(app: &Registered) -> Vec<String> {
     out
 }
 
+/// 很多软件共用的运行库、驱动，卸载后别的软件可能打不开。
+pub fn is_shared_component(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "visual c++",
+        "redistributable",
+        "webview2",
+        "runtime",
+        "directx",
+        ".net framework",
+        "asp.net",
+        "driver",
+        "windows sdk",
+        "运行库",
+        "运行时",
+        "驱动程序",
+    ];
+    let name = name.to_lowercase();
+    PARTS.iter().any(|p| name.contains(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +235,18 @@ mod tests {
         );
         assert_eq!(publisher("Google LLC"), "google");
         assert_eq!(publisher("北京字跳网络技术有限公司"), "北京字跳网络技术");
+    }
+
+    #[test]
+    fn shared_components() {
+        for yes in [
+            "Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37029",
+            "Microsoft Edge WebView2 Runtime",
+            "NVIDIA 图形驱动程序 566.14",
+        ] {
+            assert!(is_shared_component(yes), "{yes}");
+        }
+        assert!(!is_shared_component("360驱动大师") && !is_shared_component("微信"));
     }
 
     #[test]

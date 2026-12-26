@@ -278,8 +278,8 @@ fn cards(ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView) {
     list.push((
         Card {
             title: "软件".into(),
-            main: "哪些能移动，哪些不能".into(),
-            note: "归拢绿色软件和安装包，卸载不用的软件。".into(),
+            main: "卸载软件，清理残留".into(),
+            note: "也能查看哪些软件可以移动，归拢绿色软件和安装包。".into(),
             button: "查看",
             primary: false,
         },
