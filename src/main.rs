@@ -1,7 +1,7 @@
 // 发布版不显示控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use autofix::{config, launch::Launch, platform, ui::App};
+use autofix::{autosort, config, launch::Launch, platform, ui::App};
 use eframe::{NativeOptions, Renderer, egui};
 
 const TITLE: &str = "autofix 文件搜索与整理";
@@ -61,6 +61,9 @@ fn elevate(launch: &Launch) -> bool {
 fn main() {
     platform::prepare_process();
     log_panics();
+    if std::env::args().any(|a| a == autosort::ARG) {
+        return autosort::background();
+    }
     let launch = Launch::parse(std::env::args().skip(1));
     if elevate(&launch) {
         return;
@@ -98,5 +101,9 @@ fn main() {
 fn main() -> eframe::Result {
     platform::prepare_process();
     log_panics();
+    if std::env::args().any(|a| a == autosort::ARG) {
+        autosort::background();
+        return Ok(());
+    }
     run(Renderer::Glow, &Launch::parse(std::env::args().skip(1)))
 }

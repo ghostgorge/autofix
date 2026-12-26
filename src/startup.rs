@@ -504,8 +504,11 @@ impl Machine<'_> {
                 name: name.clone(),
             };
             let shown = shown.as_deref().unwrap_or(&name);
+            // 程序不在了就看不到发布者，只能看它所在的文件夹。
+            let theirs = |c: &std::ffi::OsStr| c.to_string_lossy().starts_with("Microsoft");
+            let missing = !program.exists() && program.iter().any(theirs);
             let e = self.finish(shown, source, command, enabled);
-            if !e.publisher.to_lowercase().contains("microsoft") {
+            if !missing && !e.publisher.to_lowercase().contains("microsoft") {
                 out.push(e);
             }
         }
@@ -778,6 +781,8 @@ mod tests {
         service("Manual", &ours, 0x10, 3, false);
         service("Driver", &ours, 1, 2, false);
         service("Edge", &edge, 0x10, 2, false);
+        let gone = pc.dir.path().join("Microsoft/Update/gone.exe");
+        service("Gone", &gone.display().to_string(), 0x10, 2, false);
         service("System", &system, 0x20, 2, false);
         service("Guard", &guard, 0x10, 2, false);
         let all = [

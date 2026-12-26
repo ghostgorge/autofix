@@ -1,6 +1,6 @@
 [package]
 name = "autofix"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "极速文件搜索、磁盘空间可视化与文件自动整理工具"
 

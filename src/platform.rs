@@ -205,8 +205,8 @@ pub fn pick_save(name: &str) -> Option<PathBuf> {
 
 pub use imp::{
     DirGuard, about, can_elevate, drives, empty_recycle_bin, environment, icon, in_use,
-    is_elevated, open_volume, prepare_process, processes, recycle_bin, restart_elevated,
-    running_in, set_context_menu, set_folder_icon, update_pending,
+    is_elevated, notify, open_volume, prepare_process, processes, recycle_bin, restart_elevated,
+    running_in, schedule, set_context_menu, set_folder_icon, update_pending,
 };
 #[cfg(windows)]
 pub use imp::{program_of, uninstall_command, wide, wide_path};
@@ -337,7 +337,9 @@ mod imp {
     use std::os::windows::fs::OpenOptionsExt;
     use std::ptr::{null, null_mut};
     use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+    };
     use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
     use windows_sys::Win32::Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -707,6 +709,114 @@ mod imp {
                 description: text("FileDescription").unwrap_or_default(),
                 company: text("CompanyName").unwrap_or_default(),
             })
+        }
+    }
+
+    /// 登记定时运行的计划任务，没有给出程序时取消。以普通权限运行，用电池时也照常。
+    pub fn schedule(program: Option<&Path>) -> Result<(), String> {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let name = format!("autofix 自动归类 {user}");
+        let Some(exe) = program else {
+            // 本来就没有登记过时会失败，不用理会。
+            let _ = uninstall::schtasks(&["/Delete", "/F", "/TN", &name]);
+            return Ok(());
+        };
+        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+        let xml = crate::autosort::task_xml(exe, &format!("{domain}\\{user}"));
+        let file = std::env::temp_dir().join(format!("autofix-task-{}.xml", std::process::id()));
+        let units = [0xFEFFu16].into_iter().chain(xml.encode_utf16());
+        let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+        let done = fs::write(&file, bytes).and_then(|()| {
+            let path = file.to_string_lossy();
+            uninstall::schtasks(&["/Create", "/F", "/TN", &name, "/XML", &path])
+        });
+        let _ = fs::remove_file(&file);
+        done.map_err(|_| "没能登记计划任务，可能被安全软件拦住了，或需要管理员权限".into())
+    }
+
+    /// 在右下角显示通知，等它消失。返回用户有没有点它。
+    pub fn notify(title: &str, text: &str) -> bool {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use windows_sys::Win32::UI::Shell::{
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+            NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, WM_APP, WNDCLASSW,
+        };
+        const SIGNAL: u32 = WM_APP + 1;
+        /// 用户点了通知或通知消失时收到的消息。
+        static ANSWER: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn receive(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+            let what = b as u32 & 0xFFFF;
+            if m == SIGNAL && matches!(what, NIN_BALLOONUSERCLICK | NIN_BALLOONTIMEOUT) {
+                ANSWER.store(what, Relaxed);
+            }
+            unsafe { DefWindowProcW(w, m, a, b) }
+        }
+        let class = wide("autofix-notify");
+        let exe = std::env::current_exe().unwrap_or_default();
+        let copy = |to: &mut [u16], s: &str| {
+            let last = to.len() - 1;
+            to.iter_mut()
+                .take(last)
+                .zip(s.encode_utf16())
+                .for_each(|(a, b)| *a = b);
+        };
+        unsafe {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(receive);
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let window = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            if window.is_null() {
+                return false;
+            }
+            let mut file = [0u16; 260];
+            copy(&mut file, &exe.to_string_lossy());
+            let mut icon: HICON = null_mut();
+            PrivateExtractIconsW(file.as_ptr(), 0, 32, 32, &mut icon, null_mut(), 1, 0);
+            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+            data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = window;
+            data.uID = 1;
+            data.uFlags = NIF_ICON | NIF_INFO | NIF_MESSAGE | NIF_TIP;
+            data.uCallbackMessage = SIGNAL;
+            data.hIcon = icon;
+            data.dwInfoFlags = NIIF_NONE;
+            copy(&mut data.szTip, "autofix");
+            copy(&mut data.szInfoTitle, title);
+            copy(&mut data.szInfo, text);
+            if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+                let begin = std::time::Instant::now();
+                while ANSWER.load(Relaxed) == 0 && begin.elapsed().as_secs() < 15 {
+                    let mut m: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
+            DestroyWindow(window);
+            ANSWER.load(Relaxed) == NIN_BALLOONUSERCLICK
         }
     }
 
@@ -1162,6 +1272,14 @@ mod imp {
     }
 
     pub fn update_pending() -> bool {
+        false
+    }
+
+    pub fn schedule(_program: Option<&Path>) -> Result<(), String> {
+        Err("只能在 Windows 上使用".into())
+    }
+
+    pub fn notify(_title: &str, _text: &str) -> bool {
         false
     }
 

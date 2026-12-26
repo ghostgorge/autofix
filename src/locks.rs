@@ -160,7 +160,7 @@ mod imp {
     use std::collections::HashMap;
     use std::io;
     use std::ptr::{null, null_mut};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows_sys::Wdk::Storage::FileSystem::{
         FileProcessIdsUsingFileInformation, NtQueryInformationFile,
     };
@@ -388,8 +388,8 @@ mod imp {
     }
 
     /// 打开当初查到的那个进程。已经退出时返回 `None`。
-    fn open(h: &Holder, access: u32) -> Result<Option<Handle>, String> {
-        let access = access | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    fn open(h: &Holder) -> Result<Option<Handle>, String> {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         let p = unsafe { OpenProcess(access, 0, h.id) };
         if p.is_null() {
             let e = io::Error::last_os_error();
@@ -400,7 +400,8 @@ mod imp {
         }
         let p = Handle(p);
         // 编号可能已经给了新的进程，绝不能关错。
-        Ok((started(p.0) == h.started).then_some(p))
+        let same = started(p.0) == h.started && !exited(&p, Duration::ZERO);
+        Ok(same.then_some(p))
     }
 
     fn denied() -> String {
@@ -416,7 +417,7 @@ mod imp {
     }
 
     pub fn close_windows(h: &Holder) -> Result<bool, String> {
-        let Some(p) = open(h, 0)? else {
+        let Some(p) = open(h)? else {
             return Ok(true);
         };
         let mut sent = false;
@@ -430,7 +431,7 @@ mod imp {
     }
 
     pub fn stop_services(h: &Holder, names: &[String]) -> Result<bool, String> {
-        let Some(p) = open(h, 0)? else {
+        let Some(p) = open(h)? else {
             return Ok(true);
         };
         let explain = |e: io::Error| match e.raw_os_error().map(|c| c as u32) {
@@ -462,19 +463,24 @@ mod imp {
     }
 
     pub fn kill(h: &Holder) -> Result<(), String> {
-        let Some(p) = open(h, PROCESS_TERMINATE)? else {
+        // 先占住它，编号就不会在这期间换成别的进程。
+        let Some(p) = open(h)? else {
             return Ok(());
         };
-        if unsafe { TerminateProcess(p.0, 1) } == 0 {
-            return Err(denied());
-        }
-        let begin = Instant::now();
-        if exited(&p, Duration::from_secs(5)) {
+        let ended = unsafe {
+            let k = OpenProcess(PROCESS_TERMINATE, 0, h.id);
+            !k.is_null() && TerminateProcess(Handle(k).0, 1) != 0
+        };
+        // 正好自己退出时，结束它会失败，但结果是一样的。
+        if exited(&p, Duration::from_secs(if ended { 5 } else { 0 })) {
             // 句柄在进程结束后稍晚一点才全部放开。
             std::thread::sleep(Duration::from_millis(100));
-            return Ok(());
+            Ok(())
+        } else if ended {
+            Err("它还没有完全退出，稍等一会儿再检查".into())
+        } else {
+            Err(denied())
         }
-        Err(format!("等了 {} 秒它还没有结束", begin.elapsed().as_secs()))
     }
 }
 

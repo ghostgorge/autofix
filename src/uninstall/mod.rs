@@ -16,6 +16,8 @@ pub use remove::{Outcome, remove};
 pub use scan::{Case, Leftover, Thing, scan};
 pub use system::{Hive, Key, RawValue, Scheduled, System};
 #[cfg(windows)]
+pub(crate) use windows::schtasks;
+#[cfg(windows)]
 pub use windows::{Windows, open_regedit, store_apps};
 
 /// 当前的系统。

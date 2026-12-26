@@ -119,6 +119,10 @@ pub struct Job {
     pub content: bool,
     /// 只规范文件名，文件留在原来的文件夹。
     pub in_place: bool,
+    /// 只整理这几个文件，来源里的其他文件不动。
+    pub only: Option<HashSet<PathBuf>>,
+    /// 后台自动归类，记录按天合并。
+    pub auto: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +170,9 @@ pub struct Plan {
     /// 根据内容里的标题归类或命名的文件。
     pub by_content: usize,
     pub in_place_only: bool,
+    /// 批量改名：结果必须和预览一模一样，有同名文件时不自动编号。
+    pub exact: bool,
+    pub auto: bool,
 }
 
 const DUPLICATE_FOLDER: &str = "重复文件";
@@ -244,25 +251,24 @@ fn expand(parts: &[String], f: &Facts<'_>) -> Vec<String> {
 }
 
 /// `con`、`aux` 等是 Windows 保留的设备名，不能作为文件夹名。
-fn avoid_reserved(s: String) -> String {
-    let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
-    let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+pub(crate) fn is_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
         || (stem.len() == 4
             && (stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    if device { format!("{s}_") } else { s }
+            && stem.as_bytes()[3].is_ascii_digit())
 }
 
-fn should_ignore(name: &str, e: &Entry) -> bool {
-    if e.flags & (flag::HIDDEN | flag::SYSTEM | flag::LINK) != 0 || name.starts_with("~$") {
-        return true;
-    }
+fn avoid_reserved(s: String) -> String {
+    if is_reserved(&s) { format!("{s}_") } else { s }
+}
+
+/// 还没下载完的文件。
+pub(crate) fn is_partial(name: &str) -> bool {
     let ext = extension(name).unwrap_or("").to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "lnk"
-            | "url"
-            | "tmp"
+        "tmp"
             | "part"
             | "partial"
             | "crdownload"
@@ -274,7 +280,17 @@ fn should_ignore(name: &str, e: &Entry) -> bool {
             | "xltd"
             | "td"
             | "opdownload"
-    ) || name.eq_ignore_ascii_case("desktop.ini")
+    )
+}
+
+fn should_ignore(name: &str, e: &Entry) -> bool {
+    if e.flags & (flag::HIDDEN | flag::SYSTEM | flag::LINK) != 0 || name.starts_with("~$") {
+        return true;
+    }
+    let ext = extension(name).unwrap_or("").to_ascii_lowercase();
+    is_partial(name)
+        || matches!(ext.as_str(), "lnk" | "url")
+        || name.eq_ignore_ascii_case("desktop.ini")
         || name.eq_ignore_ascii_case("thumbs.db")
 }
 
@@ -332,7 +348,7 @@ fn numbered(name: &str, n: u32, is_dir: bool) -> String {
     }
 }
 
-fn split_name(name: &str) -> (&str, &str) {
+pub(crate) fn split_name(name: &str) -> (&str, &str) {
     let ext = extension(name).unwrap_or("");
     (
         if ext.is_empty() {
@@ -580,6 +596,7 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
         copy: job.copy,
         icons: job.icons && !job.in_place,
         in_place_only: job.in_place,
+        auto: job.auto,
         ..Plan::default()
     };
     let mut names = Names::default();
@@ -598,6 +615,9 @@ pub fn plan(job: &Job, progress: &Progress) -> Result<Plan> {
         let e = ix.get(id);
         let name = ix.name(id);
         let src = ix.path(id);
+        if job.only.as_ref().is_some_and(|o| !o.contains(&src)) {
+            continue;
+        }
         let judged = if job.chat {
             chat::judge(&src, name)
         } else {
@@ -879,6 +899,42 @@ fn scan_sources(
     Ok(index.into_inner())
 }
 
+/// 一个文件夹里可以改名的文件或文件夹。
+pub(crate) struct Renamable {
+    pub paths: Vec<PathBuf>,
+    pub kept: Vec<Kept>,
+    pub ignored: usize,
+}
+
+/// 供批量改名使用：不进入软件、代码和聊天软件的文件夹，也不碰隐藏文件。
+pub(crate) fn renamable(job: &Job, folders: bool, progress: &Progress) -> Result<Renamable> {
+    check_locations(job)?;
+    let mut plan = Plan::default();
+    let ix = scan_sources(job, progress, &mut plan, &mut Names::default())?;
+    let kept: HashSet<PathBuf> = plan.kept.iter().map(|k| k.path.clone()).collect();
+    let mut out = Renamable {
+        paths: Vec::new(),
+        kept: std::mem::take(&mut plan.kept),
+        ignored: 0,
+    };
+    for id in 0..ix.len() as Id {
+        let e = ix.get(id);
+        if e.is_dir() != folders || e.flags & flag::ROOT != 0 {
+            continue;
+        }
+        let path = ix.path(id);
+        if folders && kept.contains(&path) {
+            continue;
+        }
+        if should_ignore(ix.name(id), e) || in_hidden_dir(&ix, e) {
+            out.ignored += 1;
+        } else {
+            out.paths.push(path);
+        }
+    }
+    Ok(out)
+}
+
 /// 找出内容重复的文件。每组留下名字最像原件的一份；目标里已经有的则一份都不需要。
 fn drop_duplicates(
     job: &Job,
@@ -1019,7 +1075,7 @@ fn check_software_dest(dest: &Path) -> Result<()> {
 // ---- 执行与撤销 ----
 
 #[derive(Serialize, Deserialize, Debug)]
-enum Log {
+pub(crate) enum Log {
     Start {
         time: i64,
         sources: Vec<PathBuf>,
@@ -1027,6 +1083,9 @@ enum Log {
         /// 只改了文件名。
         #[serde(default)]
         renamed: bool,
+        /// 后台自动归类。
+        #[serde(default)]
+        auto: bool,
     },
     Mkdir(PathBuf),
     /// 给这个文件夹换过图标。
@@ -1051,26 +1110,48 @@ pub struct Outcome {
     pub cancelled: bool,
 }
 
-struct Journal {
+/// 今天已有的记录可以接着写。
+fn continues(journal: &Path, plan: &Plan) -> bool {
+    // 断电留下的半行后面不能再写。
+    let whole = fs::read(journal).is_ok_and(|d| d.ends_with(b"\n"));
+    let same = |r: Record| r.session.dest == plan.dest && r.session.sources == plan.sources;
+    whole && read_journal(journal).is_ok_and(same)
+}
+
+pub(crate) struct Journal {
     file: File,
     path: PathBuf,
+    /// 这次新建的，否则是接着写今天的记录。
+    fresh: bool,
 }
 
 impl Journal {
     fn create(dir: &Path, plan: &Plan) -> Result<Journal> {
         fs::create_dir_all(dir)?;
         let now = Local::now();
-        let stamp = now.format("%Y%m%d-%H%M%S");
+        let stamp = if plan.auto {
+            now.format("%Y%m%d-auto")
+        } else {
+            now.format("%Y%m%d-%H%M%S")
+        };
         for n in 0..1000 {
             let path = dir.join(format!("{stamp}-{n:03}.jsonl"));
+            // 一天的合并成一条记录，不然每下载一个文件就多一条。
+            if plan.auto && continues(&path, plan) {
+                let file = fs::OpenOptions::new().append(true).open(&path)?;
+                let fresh = false;
+                return Ok(Journal { file, path, fresh });
+            }
             match File::create_new(&path) {
                 Ok(file) => {
-                    let mut j = Journal { file, path };
+                    let fresh = true;
+                    let mut j = Journal { file, path, fresh };
                     j.write(&Log::Start {
                         time: now.timestamp(),
                         sources: plan.sources.clone(),
                         dest: plan.dest.clone(),
                         renamed: plan.in_place_only,
+                        auto: plan.auto,
                     })?;
                     return Ok(j);
                 }
@@ -1081,7 +1162,7 @@ impl Journal {
         bail!("无法创建整理记录")
     }
 
-    fn write(&mut self, line: &Log) -> Result<()> {
+    pub(crate) fn write(&mut self, line: &Log) -> Result<()> {
         let mut text = serde_json::to_string(line)?;
         text.push('\n');
         self.file
@@ -1106,7 +1187,11 @@ impl Journal {
 pub fn execute(plan: &Plan, progress: &Progress, history: &Path) -> Result<Outcome> {
     let mut journal = Journal::create(history, plan)?;
     let mut out = Outcome::default();
-    for m in plan.moves.iter().filter(|m| m.enabled) {
+    if plan.exact {
+        out = crate::rename::execute(plan, progress, &mut journal)?;
+    }
+    let moves = plan.moves.iter().filter(|m| m.enabled && !plan.exact);
+    for m in moves {
         if progress.cancel.load(Relaxed) {
             out.cancelled = true;
             break;
@@ -1123,7 +1208,7 @@ pub fn execute(plan: &Plan, progress: &Progress, history: &Path) -> Result<Outco
     if plan.icons && out.moved > 0 {
         add_icons(&mut journal, plan)?;
     }
-    if out.moved == 0 {
+    if out.moved == 0 && journal.fresh {
         let path = journal.path.clone();
         drop(journal);
         undo(&path)?;
@@ -1236,7 +1321,7 @@ fn copy_is_redundant(from: &Path, to: &Path) -> bool {
 /// 文件被占用时的说明。
 pub const IN_USE: &str = "正被其他程序使用";
 
-fn explain(e: &anyhow::Error) -> String {
+pub(crate) fn explain(e: &anyhow::Error) -> String {
     let Some(io) = e.downcast_ref::<io::Error>() else {
         return e.to_string();
     };
@@ -1260,6 +1345,7 @@ pub struct Session {
     pub moved: usize,
     pub copy: bool,
     pub renamed: bool,
+    pub auto: bool,
 }
 
 struct Record {
@@ -1284,6 +1370,7 @@ fn read_journal(path: &Path) -> Result<Record> {
                 sources,
                 dest,
                 renamed,
+                auto,
             } => {
                 session = Some(Session {
                     journal: path.to_owned(),
@@ -1296,6 +1383,7 @@ fn read_journal(path: &Path) -> Result<Record> {
                     moved: 0,
                     copy: false,
                     renamed,
+                    auto,
                 });
             }
             Log::Mkdir(d) => created.push(d),
@@ -1330,7 +1418,9 @@ pub fn sessions(history: &Path) -> Vec<Session> {
         .map(|r| r.session)
         .filter(|s| s.moved > 0)
         .collect();
-    list.sort_by(|a, b| b.journal.cmp(&a.journal));
+    // 自动归类的记录会接着写，按最后一次写入排。
+    let time = |s: &Session| fs::metadata(&s.journal).and_then(|m| m.modified()).ok();
+    list.sort_by_cached_key(|s| std::cmp::Reverse((time(s), s.journal.clone())));
     list
 }
 
@@ -1343,6 +1433,8 @@ pub struct Undone {
     pub kept: usize,
     /// 原位置已有同名文件等原因没有恢复，记录会保留以便重试。
     pub failed: Vec<(PathBuf, String)>,
+    /// 恢复到原处的文件。
+    pub paths: Vec<PathBuf>,
 }
 
 pub fn undo(journal: &Path) -> Result<Undone> {
@@ -1368,7 +1460,10 @@ pub fn undo(journal: &Path) -> Result<Undone> {
             .map_or(Ok(()), fs::create_dir_all)
             .and_then(|()| move_no_replace(to, from));
         match result {
-            Ok(()) => out.restored += 1,
+            Ok(()) => {
+                out.restored += 1;
+                out.paths.push(from.clone());
+            }
             Err(e) => {
                 let why = if e.kind() == io::ErrorKind::AlreadyExists {
                     "原位置已有同名文件".into()
@@ -1399,6 +1494,7 @@ pub fn undo(journal: &Path) -> Result<Undone> {
             sources: s.sources.clone(),
             dest: s.dest.clone(),
             renamed: s.renamed,
+            auto: s.auto,
         }];
         lines.extend(record.created.into_iter().map(Log::Mkdir));
         lines.extend(record.icons.into_iter().map(Log::Icon));

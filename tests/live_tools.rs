@@ -2,7 +2,10 @@
 
 #![cfg(windows)]
 
+use autofix::autosort;
+use autofix::config::Config;
 use autofix::locks::{self, Holder, Kind};
+use autofix::organize;
 use autofix::platform;
 use autofix::scan::Progress;
 use autofix::startup::{self, Entry, Machine};
@@ -154,10 +157,10 @@ fn finds_and_closes_whoever_holds_a_file() {
     for path in [&file, &dir] {
         let h = wait_for(path, &child);
         assert_eq!(h.kind, Kind::App);
-        assert_eq!(h.files, [file.clone()]);
+        assert_eq!(h.files, std::slice::from_ref(&file));
         assert!(h.name.contains("PowerShell"), "{}", h.name);
     }
-    assert!(platform::move_to_trash(&[file.clone()]).is_err());
+    assert!(platform::move_to_trash(std::slice::from_ref(&file)).is_err());
     locks::kill(&wait_for(&file, &child)).unwrap();
     child.wait().unwrap();
     assert!(who(&dir).is_empty());
@@ -171,7 +174,7 @@ fn finds_and_closes_whoever_holds_a_file() {
         .spawn()
         .unwrap();
     let h = wait_for(&dir, &child);
-    assert_eq!(h.files, [exe.clone()]);
+    assert_eq!(h.files, std::slice::from_ref(&exe));
     locks::kill(&h).unwrap();
     child.wait().unwrap();
     // 已经结束的再结束一次也没有关系，不会误伤别的进程。
@@ -215,6 +218,65 @@ fn finds_and_closes_whoever_holds_a_file() {
     child.kill().ok();
     child.wait().unwrap();
     assert!(found, "没有查到停在文件夹里的命令行");
-    platform::move_to_trash(&[dir.clone()]).unwrap();
+    platform::move_to_trash(std::slice::from_ref(&dir)).unwrap();
     assert!(!dir.exists());
+}
+
+#[test]
+#[ignore = "会登记计划任务并改写 autofix 的设置"]
+fn new_downloads_are_sorted_in_the_background() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\")).join("下载 & 测试");
+    fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("以前就有.pdf");
+    fs::write(&old, "x").unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    let mut c = Config::load();
+    c.auto.on = true;
+    c.auto.folder = Some(dir.clone());
+    c.auto.minutes = 0;
+    c.auto.since = autosort::now();
+    c.organize.template = "{类型}".into();
+    c.save().unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    for f in ["新的.pdf", "照片.jpg", "没下载完.zip.crdownload"] {
+        fs::write(dir.join(f), f).unwrap();
+    }
+
+    let exe = Path::new(env!("CARGO_BIN_EXE_autofix"));
+    platform::schedule(Some(exe)).unwrap();
+    let name = format!("autofix 自动归类 {}", std::env::var("USERNAME").unwrap());
+    let xml = cmd("schtasks", &["/Query", "/XML", "/TN", &name]);
+    println!("{xml}");
+    assert!(xml.contains("<Interval>PT5M</Interval>"));
+    assert!(!xml.contains("HighestAvailable"));
+    cmd("schtasks", &["/Run", "/TN", &name]);
+    let begin = Instant::now();
+    let photo = dir.join("图片").join("照片.jpg");
+    while !photo.exists() && begin.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // 等它显示完通知退出。
+    std::thread::sleep(Duration::from_secs(3));
+    println!("{:?}　{:?}", begin.elapsed(), autosort::State::load());
+    assert!(photo.exists(), "计划任务没有归类");
+    assert!(dir.join("文档").join("新的.pdf").exists());
+    assert!(old.exists() && dir.join("没下载完.zip.crdownload").exists());
+    let list = organize::sessions(&autosort::history_dir());
+    assert!(list[0].auto && list[0].moved == 2, "{list:?}");
+    organize::undo(&list[0].journal).unwrap();
+    assert!(dir.join("照片.jpg").exists());
+
+    platform::schedule(None).unwrap();
+    let query = ["/Query", "/TN", &name];
+    let left = Command::new("schtasks").args(query).output().unwrap();
+    assert!(!left.status.success(), "计划任务没有删掉");
+    c.auto = Default::default();
+    c.save().unwrap();
+
+    let begin = Instant::now();
+    platform::notify("归类了 2 个新下载的文件", "测试通知");
+    // 登记图标失败时会立刻返回。
+    println!("通知显示了 {:?}", begin.elapsed());
 }

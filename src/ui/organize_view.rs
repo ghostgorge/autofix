@@ -1,9 +1,11 @@
+use super::auto_view::AutoView;
+use super::rename_view::RenameView;
 use super::search_view::chip;
 use super::software_view::verdict_icon;
 use super::task::Task;
 use super::{Action, Env, disclosure, elided, empty_state, format, theme};
+use crate::autosort::{self, history_dir};
 use crate::chat::{self, Account};
-use crate::config;
 use crate::engine::Phase;
 use crate::organize::{
     self, Job, Naming, Outcome, PRESETS, Plan, Rule, Session, Undone, VARIABLES,
@@ -32,6 +34,16 @@ enum Source {
     Chat(usize),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    /// 分类放进文件夹。
+    Sort,
+    /// 只规范文件名，不移动。
+    Clean,
+    /// 按用户填写的格式批量改名。
+    Rename,
+}
+
 #[derive(Clone, Copy)]
 enum Row {
     Group(usize),
@@ -46,8 +58,8 @@ struct Group {
     size: u64,
 }
 
-struct Preview {
-    plan: Plan,
+pub struct Preview {
+    pub plan: Plan,
     groups: Vec<Group>,
     open: HashSet<usize>,
     kept_open: bool,
@@ -61,8 +73,9 @@ pub struct OrganizeView {
     /// 用户自己改过目标，之后切换来源不再自动填写。
     dest_edited: bool,
     recurse: bool,
-    /// 只规范文件名，不移动。
-    in_place: bool,
+    method: Method,
+    rename: RenameView,
+    auto_sort: AutoView,
     copy_chat: bool,
     /// 找到聊天账号后自动选中。
     want_chat: bool,
@@ -74,12 +87,6 @@ pub struct OrganizeView {
     result: Option<(String, Vec<(PathBuf, String)>)>,
     task: Option<Task<Done>>,
     sessions: Option<Vec<Session>>,
-}
-
-fn history_dir() -> PathBuf {
-    config::data_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("history")
 }
 
 fn documents() -> PathBuf {
@@ -101,7 +108,9 @@ impl OrganizeView {
             folder,
             dest_edited: false,
             recurse: false,
-            in_place: false,
+            method: Method::Sort,
+            rename: RenameView::default(),
+            auto_sort: AutoView::default(),
             copy_chat: true,
             want_chat: false,
             auto: false,
@@ -120,6 +129,15 @@ impl OrganizeView {
         self.dest_edited = false;
         self.auto = true;
         self.sync_dest();
+    }
+
+    /// 批量改这几项的名字。
+    pub fn rename(&mut self, list: Vec<PathBuf>) {
+        self.source = Source::Folder;
+        self.method = Method::Rename;
+        self.preview = None;
+        self.result = None;
+        self.rename.set_list(list);
     }
 
     pub fn show_plan(&mut self, plan: Plan) {
@@ -207,6 +225,9 @@ impl OrganizeView {
                 }
                 self.result = Some((text, u.failed));
                 self.sessions = None;
+                if env.config.auto.on {
+                    autosort::leave_alone(&env.config.auto, &u.paths);
+                }
                 true
             }
             Done::Executed(Err(e), _) | Done::Undone(Err(e)) => {
@@ -237,6 +258,9 @@ impl OrganizeView {
     pub fn show(&mut self, ui: &mut Ui, env: &mut Env<'_>) -> bool {
         self.find_accounts(env);
         let changed = self.collect(env);
+        if changed {
+            self.rename.reload();
+        }
         let area = ui.available_rect_before_wrap();
         let side = (area.width() * 0.36).clamp(330.0, 430.0);
         let (left, right) = area.split_left_right_at_x(area.left() + side);
@@ -266,6 +290,9 @@ impl OrganizeView {
         egui::Panel::bottom("organize-start")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
             .show(ui, |ui| {
+                if self.renaming() == Some(Method::Rename) {
+                    return;
+                }
                 let width = ui.available_width();
                 start = theme::primary(ui, !busy, "预览整理结果", width).clicked();
                 ui.vertical_centered(|ui| ui.weak("预览不会改动任何文件"));
@@ -278,7 +305,7 @@ impl OrganizeView {
                 self.source_section(ui);
                 ui.add_space(10.0);
                 self.method_section(ui, env);
-                if !self.renaming() {
+                if self.renaming().is_none() {
                     ui.add_space(10.0);
                     self.dest_section(ui);
                     ui.add_space(10.0);
@@ -297,6 +324,17 @@ impl OrganizeView {
 
     fn source_section(&mut self, ui: &mut Ui) {
         ui.label(theme::title("来源", 15.0));
+        if self.renaming() == Some(Method::Rename)
+            && let Some(n) = self.rename.selected()
+        {
+            ui.horizontal(|ui| {
+                ui.label(format!("选中的 {} 项", format::count(n)));
+                if ui.button("改为整个文件夹").clicked() {
+                    self.rename.clear_list();
+                }
+            });
+            return;
+        }
         let before = (
             self.source.clone(),
             self.folder.clone(),
@@ -391,8 +429,9 @@ impl OrganizeView {
         }
     }
 
-    fn renaming(&self) -> bool {
-        self.in_place && self.source == Source::Folder
+    /// 在原地改名的方式；要移动或复制时没有。
+    fn renaming(&self) -> Option<Method> {
+        (self.method != Method::Sort && self.source == Source::Folder).then_some(self.method)
     }
 
     fn method_section(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
@@ -400,23 +439,49 @@ impl OrganizeView {
         let chat = self.source != Source::Folder;
         ui.label(theme::title("整理方式", 15.0));
         if !chat {
-            let before = self.in_place;
+            let before = self.method;
             ui.horizontal(|ui| {
-                if chip(ui, !self.in_place, "分类放进文件夹", None).clicked() {
-                    self.in_place = false;
-                }
-                if chip(ui, self.in_place, "只规范文件名，不移动", None).clicked() {
-                    self.in_place = true;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (m, label, tip) in [
+                    (Method::Sort, "分类放进文件夹", ""),
+                    (
+                        Method::Clean,
+                        "规范文件名",
+                        "自动去掉 (1)、副本等，乱码名改成日期。不移动文件",
+                    ),
+                    (
+                        Method::Rename,
+                        "批量改名",
+                        "自己决定怎么改：查找替换、编号、加日期。不移动文件",
+                    ),
+                ] {
+                    let r = chip(ui, self.method == m, label, None);
+                    let r = if tip.is_empty() {
+                        r
+                    } else {
+                        r.on_hover_text(tip)
+                    };
+                    if r.clicked() {
+                        self.method = m;
+                    }
                 }
             });
-            if self.in_place != before {
+            if self.method != before {
                 self.preview = None;
-                if self.in_place && p.naming == Naming::Keep {
+                self.result = None;
+                self.rename.reload();
+                if self.method == Method::Clean && p.naming == Naming::Keep {
                     p.naming = Naming::Clean;
                 }
             }
+            if self.method == Method::Rename {
+                if self.rename.options(ui) {
+                    self.result = None;
+                }
+                return;
+            }
         }
-        let renaming = self.renaming();
+        let renaming = self.renaming().is_some();
         if !renaming {
             let current = PRESETS
                 .iter()
@@ -581,9 +646,11 @@ impl OrganizeView {
             software: None,
             icons: prefs.icons,
             content: prefs.content,
-            in_place: self.in_place && !chat,
+            in_place: self.renaming().is_some(),
+            only: None,
+            auto: false,
         };
-        let software = prefs.software && !chat && !self.renaming();
+        let software = prefs.software && !chat && self.renaming().is_none();
         self.result = None;
         self.preview = None;
         self.spawn("正在分析文件", 0, move |progress| {
@@ -605,6 +672,21 @@ impl OrganizeView {
             self.preview(ui, env);
             return;
         }
+        let renaming = self.renaming() == Some(Method::Rename);
+        if renaming && self.result.is_none() {
+            let plan = self.rename.show(ui, env, &self.folder, self.recurse);
+            if let Some(plan) = plan {
+                let n = plan.moves.iter().filter(|m| m.enabled).count();
+                self.spawn("正在改名", n, move |progress| {
+                    let r = organize::execute(&plan, progress, &history_dir());
+                    Done::Executed(r.map_err(|e| e.to_string()), "改名")
+                });
+                return;
+            }
+            if !self.rename.is_idle() {
+                return;
+            }
+        }
         if let Some((text, failed)) = &self.result {
             ui.label(RichText::new(text).size(16.0));
             if !failed.is_empty() {
@@ -624,6 +706,12 @@ impl OrganizeView {
                     });
             }
             ui.add_space(12.0);
+            if renaming && ui.button("继续改名").clicked() {
+                self.result = None;
+            }
+        }
+        if self.renaming().is_none() && self.auto_sort.show(ui, env) {
+            self.sessions = None;
         }
         self.history(ui);
     }
@@ -718,7 +806,9 @@ impl OrganizeView {
             .sessions
             .get_or_insert_with(|| organize::sessions(&history_dir()));
         if list.is_empty() {
-            if self.result.is_none() {
+            if self.result.is_none() && self.method == Method::Rename {
+                RenameView::nothing(ui);
+            } else if self.result.is_none() {
                 empty_state(
                     ui,
                     "选好来源，点“预览整理结果”",
@@ -741,9 +831,10 @@ impl OrganizeView {
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            let verb = match (s.renamed, s.copy) {
-                                (true, _) => "改名",
-                                (_, true) => "复制",
+                            let verb = match (s.auto, s.renamed, s.copy) {
+                                (true, ..) => "自动归类",
+                                (_, true, _) => "改名",
+                                (_, _, true) => "复制",
                                 _ => "移动",
                             };
                             ui.label(format!(
@@ -776,7 +867,7 @@ impl OrganizeView {
 }
 
 impl Preview {
-    fn new(plan: Plan) -> Preview {
+    pub fn new(plan: Plan) -> Preview {
         let mut groups: Vec<Group> = Vec::new();
         for (i, m) in plan.moves.iter().enumerate() {
             match groups.last_mut() {
@@ -806,7 +897,15 @@ impl Preview {
         }
     }
 
-    fn rows(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
+    /// 重新计算之后，展开着的文件夹仍然展开。
+    pub fn keep_open(&mut self, old: &Preview) {
+        if self.groups.len() != old.groups.len() {
+            return;
+        }
+        self.open.clone_from(&old.open);
+    }
+
+    pub fn rows(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
         let mut rows = Vec::new();
         for (g, group) in self.groups.iter().enumerate() {
             rows.push(Row::Group(g));
@@ -879,7 +978,11 @@ impl Preview {
             moves.iter_mut().for_each(|m| m.enabled = all);
         }
         let name = if group.folder.is_empty() {
-            "（目标文件夹）"
+            if self.plan.in_place_only {
+                "（这个文件夹）"
+            } else {
+                "（目标文件夹）"
+            }
         } else {
             &group.folder
         };
@@ -937,9 +1040,13 @@ impl Preview {
                 1.0,
             );
         } else {
-            write(ui, &new, text, 0.62);
+            write(ui, &new, if m.enabled { text } else { weak }, 0.5);
             if old != new {
-                write(ui, &format!("原名 {old}"), weak, 1.0);
+                let room = if m.tip.is_some() { 0.6 } else { 1.0 };
+                write(ui, &format!("原名 {old}"), weak, room);
+            }
+            if let Some(t) = &m.tip {
+                write(ui, t, warn, 1.0);
             }
         }
         r.clone().on_hover_ui(|ui| {

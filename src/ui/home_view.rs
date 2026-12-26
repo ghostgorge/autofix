@@ -235,7 +235,11 @@ fn cards(ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView, startup: Option<
                     count(pile.files),
                     format::size(pile.bytes)
                 ),
-                note: "按类型、名称和内容分到各自的文件夹，可以撤销。".into(),
+                note: if *name == "下载" {
+                    "按类型、名称和内容分好，可以撤销。以后新下载的也能自动归类。".into()
+                } else {
+                    "按类型、名称和内容分到各自的文件夹，可以撤销。".into()
+                },
                 button: "整理",
                 primary: pile.files >= 20,
             },

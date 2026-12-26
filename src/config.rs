@@ -1,5 +1,6 @@
 //! 用户设置，保存在 `%APPDATA%\autofix\config.json`。
 
+use crate::autosort;
 use crate::organize::{self, Naming, Rule};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ pub struct Config {
     pub elevate: bool,
     /// 在资源管理器的右键菜单里显示。
     pub context_menu: bool,
+    /// 新下载的文件自动归类。
+    pub auto: autosort::Settings,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             keep: Vec::new(),
             elevate: true,
             context_menu: false,
+            auto: autosort::Settings::default(),
         }
     }
 }

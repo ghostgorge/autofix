@@ -1,10 +1,12 @@
 //! 图形界面。
 
+mod auto_view;
 mod clean_view;
 mod format;
 mod home_view;
 mod locks_view;
 mod organize_view;
+mod rename_view;
 mod search_view;
 mod settings;
 mod software_view;
@@ -69,6 +71,8 @@ enum Action {
     ShowSpace(PathBuf),
     /// 切到整理页并选中这个文件夹。
     Organize(PathBuf),
+    /// 切到整理页，批量改这几项的名字。
+    Rename(Vec<PathBuf>),
     /// 切到整理页并选中聊天账号。
     OrganizeChat,
     Go(Tab),
@@ -175,6 +179,9 @@ impl App {
         if config.context_menu {
             // 程序可能被移动过，更新菜单里记录的位置。
             std::thread::spawn(|| platform::set_context_menu(true));
+        }
+        if config.auto.on {
+            std::thread::spawn(crate::autosort::refresh_schedule);
         }
         let mut app = App {
             engine,
@@ -330,6 +337,10 @@ impl App {
             }
             Action::Organize(p) => {
                 self.organize.set_source(p);
+                self.tab = Tab::Organize;
+            }
+            Action::Rename(list) => {
+                self.organize.rename(list);
                 self.tab = Tab::Organize;
             }
             Action::OrganizeChat => {
@@ -642,6 +653,10 @@ fn file_menu(ui: &mut Ui, ix: &Index, ids: &[Id], actions: &mut Vec<Action>) {
     let has_root = ids
         .iter()
         .any(|&i| ix.get(i).flags & crate::index::flag::ROOT != 0);
+    if !has_root && ui.button("批量改名…").clicked() {
+        actions.push(Action::Rename(paths()));
+        ui.close();
+    }
     if !has_root && ui.button("移到回收站…").clicked() {
         actions.push(Action::Trash(paths()));
         ui.close();
