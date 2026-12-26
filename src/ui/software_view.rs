@@ -1,4 +1,5 @@
 use super::search_view::chip;
+use super::uninstall_view::UninstallView;
 use super::{Action, Env, empty_state, format, theme};
 use crate::engine::Phase;
 use crate::organize::{self, Plan};
@@ -30,6 +31,9 @@ pub struct SoftwareView {
     checked: HashSet<PathBuf>,
     focus: Option<usize>,
     dest: String,
+    /// 在看“移动和归拢”，否则是“卸载”。
+    moving: bool,
+    uninstall: UninstallView,
 }
 
 fn verdict_color(v: Verdict) -> Color32 {
@@ -89,14 +93,16 @@ impl SoftwareView {
         }
         s.running = true;
         let (slot, shared, ctx) = (self.survey.clone(), env.shared.clone(), ui.ctx().clone());
+        let load_icons = self.uninstall.icons.loader(ctx.clone());
         std::thread::spawn(move || {
             let system = platform::environment();
-            let items = software::survey(&shared.index.read(), &system);
+            let items = Arc::new(software::survey(&shared.index.read(), &system));
             *slot.lock() = Survey {
                 running: false,
-                items: Some(Arc::new(items)),
+                items: Some(items.clone()),
             };
             ctx.request_repaint();
+            load_icons(&items);
         });
     }
 
@@ -132,14 +138,24 @@ impl SoftwareView {
             return None;
         }
 
+        if self.uninstall.busy() {
+            if self.uninstall.show_flow(ui, env) {
+                self.invalidate();
+            }
+            return None;
+        }
         self.filters(ui, env, running);
         ui.add_space(4.0);
+        if !self.moving {
+            self.uninstall.show_list(ui, env, &self.items);
+            return None;
+        }
         let shown: Vec<usize> = (0..self.items.len()).filter(|&i| self.visible(i)).collect();
         let mut plan = None;
         egui::Panel::bottom("software-actions")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
             .show(ui, |ui| {
-                self.detail(ui, env);
+                self.detail(ui);
                 plan = self.action_bar(ui, env, &shown);
             });
         if shown.is_empty() {
@@ -158,53 +174,66 @@ impl SoftwareView {
                 || it.name.to_lowercase().contains(&self.filter.to_lowercase()))
     }
 
-    fn filters(&mut self, ui: &mut Ui, env: &Env<'_>, running: bool) {
+    fn filters(&mut self, ui: &mut Ui, env: &mut Env<'_>, running: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let count = |f: &dyn Fn(&Item) -> bool| self.items.iter().filter(|i| f(i)).count();
-            let total = format!("全部 {}", self.items.len());
-            if chip(
-                ui,
-                self.verdict.is_none() && self.kind.is_none(),
-                &total,
-                None,
-            )
-            .clicked()
-            {
-                (self.verdict, self.kind) = (None, None);
-            }
-            for v in [Verdict::Movable, Verdict::Careful, Verdict::Fixed] {
-                let label = format!("{} {}", v.label(), count(&|i| i.advice.verdict == v));
-                let on = self.verdict == Some(v);
-                if chip(ui, on, &label, Some(verdict_color(v))).clicked() {
-                    self.verdict = if on { None } else { Some(v) };
+            for (moving, label) in [(false, "卸载"), (true, "移动和归拢")] {
+                let on = self.moving == moving;
+                if ui.selectable_label(on, theme::title(label, 14.0)).clicked() {
+                    self.moving = moving;
                 }
             }
-            ui.add_space(10.0);
-            for k in [
-                Kind::Installed,
-                Kind::Portable,
-                Kind::Installer,
-                Kind::SingleFile,
-            ] {
-                let label = format!("{} {}", k.label(), count(&|i| i.kind == k));
-                let on = self.kind == Some(k);
-                if chip(ui, on, &label, None).clicked() {
-                    self.kind = if on { None } else { Some(k) };
-                }
+            ui.separator();
+            if self.moving {
+                self.move_filters(ui);
+            } else {
+                self.uninstall.filters(ui, env, &self.items);
             }
-            ui.add_space(10.0);
-            ui.add(
-                TextEdit::singleline(&mut self.filter)
-                    .hint_text("筛选名称")
-                    .desired_width(120.0),
-            );
             if running {
                 ui.add(Spinner::new().size(16.0));
             } else if ui.button("重新盘点").clicked() {
                 self.start(ui, env);
             }
         });
+    }
+
+    fn move_filters(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let count = |f: &dyn Fn(&Item) -> bool| self.items.iter().filter(|i| f(i)).count();
+        let total = format!("全部 {}", self.items.len());
+        let all = self.verdict.is_none() && self.kind.is_none();
+        if chip(ui, all, &total, None).clicked() {
+            (self.verdict, self.kind) = (None, None);
+        }
+        for v in [Verdict::Movable, Verdict::Careful, Verdict::Fixed] {
+            let label = format!("{} {}", v.label(), count(&|i| i.advice.verdict == v));
+            let on = self.verdict == Some(v);
+            if chip(ui, on, &label, Some(verdict_color(v))).clicked() {
+                self.verdict = if on { None } else { Some(v) };
+            }
+        }
+        ui.add_space(10.0);
+        for k in [
+            Kind::Installed,
+            Kind::Store,
+            Kind::Portable,
+            Kind::Installer,
+            Kind::SingleFile,
+        ] {
+            let n = count(&|i| i.kind == k);
+            if k == Kind::Store && n == 0 {
+                continue;
+            }
+            let on = self.kind == Some(k);
+            if chip(ui, on, &format!("{} {n}", k.label()), None).clicked() {
+                self.kind = if on { None } else { Some(k) };
+            }
+        }
+        ui.add_space(10.0);
+        ui.add(
+            TextEdit::singleline(&mut self.filter)
+                .hint_text("筛选名称")
+                .desired_width(120.0),
+        );
     }
 
     fn table(&mut self, ui: &mut Ui, env: &mut Env<'_>, shown: &[usize]) {
@@ -295,7 +324,7 @@ impl SoftwareView {
             });
     }
 
-    fn detail(&self, ui: &mut Ui, env: &mut Env<'_>) {
+    fn detail(&self, ui: &mut Ui) {
         let Some(it) = self.focus.and_then(|i| self.items.get(i)) else {
             ui.weak("点选一个软件，查看能不能移动以及建议的做法。");
             return;
@@ -306,18 +335,6 @@ impl SoftwareView {
             ui.label(format!("{}。{}", it.advice.reason, it.advice.tip));
             if !it.detail.is_empty() {
                 ui.weak(&it.detail);
-            }
-            if let Some(command) = &it.uninstall {
-                if ui.button("卸载…").clicked() {
-                    env.actions
-                        .push(Action::Uninstall(it.name.clone(), command.clone()));
-                }
-            } else if it.kind == Kind::Installed
-                && cfg!(windows)
-                && ui.button("打开“已安装的应用”").clicked()
-            {
-                env.actions
-                    .push(Action::Open("ms-settings:appsfeatures".into()));
             }
         });
     }
@@ -367,7 +384,19 @@ impl SoftwareView {
         plan
     }
 
-    /// 移动过文件之后，列表需要重新盘点。
+    pub fn dialog(&mut self, ctx: &egui::Context, elevated: bool, actions: &mut Vec<Action>) {
+        self.uninstall.dialog(ctx, elevated, actions);
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.uninstall.dialog_open()
+    }
+
+    pub fn finish(&self) {
+        self.uninstall.finish();
+    }
+
+    /// 移动或卸载之后，列表需要重新盘点。
     pub fn invalidate(&mut self) {
         self.survey.lock().items = None;
         self.checked.clear();
@@ -375,5 +404,7 @@ impl SoftwareView {
 }
 
 fn can_move(it: &Item) -> bool {
-    it.path.is_some() && it.kind != Kind::Installed && it.advice.verdict != Verdict::Fixed
+    it.path.is_some()
+        && !matches!(it.kind, Kind::Installed | Kind::Store)
+        && it.advice.verdict != Verdict::Fixed
 }

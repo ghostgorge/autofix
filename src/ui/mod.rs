@@ -10,6 +10,7 @@ mod software_view;
 mod space_view;
 mod task;
 mod theme;
+mod uninstall_view;
 
 use crate::config::{self, Config};
 use crate::engine::{Engine, Phase, Shared};
@@ -71,14 +72,17 @@ enum Action {
     Twins,
     /// 切到清理页并展开这些项目。
     Review(&'static [&'static str]),
-    /// 运行软件自带的卸载程序：(名称, 命令)
-    Uninstall(String, String),
+    /// 用浏览器打开网页。
+    Web(String),
+    /// 在注册表编辑器里查看。
+    Regedit(crate::uninstall::Key),
     /// 以管理员身份重新启动。
     Elevate,
     Rescan,
     SaveConfig,
     Toast(String),
     Error(String),
+    Nothing,
 }
 
 struct Toast {
@@ -139,7 +143,6 @@ pub struct App {
     settings: SettingsView,
     toaster: Toaster,
     confirm_trash: Option<Vec<PathBuf>>,
-    confirm_uninstall: Option<(String, String)>,
     launch: Launch,
     drives: Vec<Drive>,
     drives_checked: Instant,
@@ -179,7 +182,6 @@ impl App {
             config,
             tab: Tab::Home,
             confirm_trash: None,
-            confirm_uninstall: None,
             launch: launch.clone(),
             drives: platform::drives(),
             drives_checked: Instant::now(),
@@ -194,6 +196,7 @@ impl App {
                 app.space.go_to(Some(p));
                 app.tab = Tab::Space;
             }
+            Some(launch::Task::Software) => app.tab = Tab::Software,
             None => {}
         }
         app
@@ -334,13 +337,22 @@ impl App {
                 self.clean.show_items(ids);
                 self.tab = Tab::Clean;
             }
-            Action::Uninstall(name, command) => self.confirm_uninstall = Some((name, command)),
+            Action::Web(url) => self
+                .toaster
+                .run(move || platform::open_url(&url).map(|_| None)),
+            Action::Regedit(key) => self
+                .toaster
+                .run(move || crate::uninstall::open_regedit(&key).map(|_| None)),
             Action::Elevate => {
                 // 新实例会读写同一份缓存，先把旧的收尾再启动。
                 let next = Launch {
                     elevated: true,
                     directx: false,
-                    ..self.launch.clone()
+                    // 从软件页提升权限时，打开后还回到这里。
+                    task: match self.tab {
+                        Tab::Software => Some(launch::Task::Software),
+                        _ => self.launch.task.clone(),
+                    },
                 };
                 if platform::restart_elevated(&next.command_line()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -365,6 +377,7 @@ impl App {
             }
             Action::Toast(t) => self.toaster.show(t, false),
             Action::Error(t) => self.toaster.show(t, true),
+            Action::Nothing => {}
         }
     }
 
@@ -401,30 +414,6 @@ impl App {
             });
         } else if close || response.should_close() {
             self.confirm_trash = None;
-        }
-    }
-
-    fn uninstall_dialog(&mut self, ctx: &egui::Context) {
-        let Some((name, _)) = &self.confirm_uninstall else {
-            return;
-        };
-        let (mut yes, mut close) = (false, false);
-        let response = theme::dialog(ctx, "uninstall").show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.label(theme::title(format!("卸载“{name}”？"), 17.0));
-            ui.label("会打开它自带的卸载程序，请按提示完成。卸载后点“重新盘点”刷新列表。");
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                yes = theme::primary(ui, true, "打开卸载程序", 130.0).clicked();
-                close = ui.button("取消").clicked();
-            });
-        });
-        if yes {
-            let (_, command) = self.confirm_uninstall.take().unwrap();
-            self.toaster
-                .run(move || platform::run_uninstaller(&command).map(|_| None));
-        } else if close || response.should_close() {
-            self.confirm_uninstall = None;
         }
     }
 
@@ -496,7 +485,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.status_bar(ui));
         // 弹窗打开时，快捷键不应作用到后面的列表。
         let modal = self.confirm_trash.is_some()
-            || self.confirm_uninstall.is_some()
+            || self.software.dialog_open()
             || self.clean.dialog_open()
             || self.settings.open;
         CentralPanel::default()
@@ -541,7 +530,7 @@ impl eframe::App for App {
             },
         );
         self.confirm_dialog(&ctx);
-        self.uninstall_dialog(&ctx);
+        self.software.dialog(&ctx, self.elevated, &mut actions);
         self.clean.confirm_dialog(&ctx);
         for a in actions {
             self.perform(&ctx, a);
@@ -552,6 +541,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.organize.finish();
         self.clean.finish();
+        self.software.finish();
         self.engine.shutdown();
     }
 }

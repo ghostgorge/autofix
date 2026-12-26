@@ -292,7 +292,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "autofix"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -315,6 +315,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trash",
+ "windows",
  "windows-registry",
  "windows-sys 0.101.0",
  "winresource",

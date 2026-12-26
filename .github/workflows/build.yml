@@ -52,6 +52,23 @@ jobs:
           path: target/release/autofix.exe
           if-no-files-found: error
 
+  # 会真的卸载几个软件，所以单独用一台机器。
+  uninstall:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: uninstall-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            uninstall-
+            windows-
+      - name: 在真实系统上卸载并清理残留
+        run: cargo test --release --test live_uninstall -- --ignored --nocapture --test-threads 1
+
   ntfs:
     runs-on: ubuntu-latest
     steps:
@@ -64,7 +81,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, ntfs]
+    needs: [windows, uninstall, ntfs]
     runs-on: ubuntu-latest
     permissions:
       contents: write

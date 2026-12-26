@@ -11,6 +11,7 @@ pub const DIRECTX: &str = "--directx";
 pub enum Task {
     Organize(PathBuf),
     Space(PathBuf),
+    Software,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +31,7 @@ impl Launch {
                 DIRECTX => out.directx = true,
                 "--organize" => out.task = args.next().and_then(folder).map(Task::Organize),
                 "--space" => out.task = args.next().and_then(folder).map(Task::Space),
+                "--software" => out.task = Some(Task::Software),
                 _ => {}
             }
         }
@@ -45,6 +47,7 @@ impl Launch {
             Some(Task::Space(p)) => {
                 out.extend(["--space".into(), p.to_string_lossy().into_owned()]);
             }
+            Some(Task::Software) => out.push("--software".into()),
             None => {}
         }
         if self.elevated {

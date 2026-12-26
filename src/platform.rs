@@ -149,11 +149,42 @@ pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     imp::move_no_replace(from, to)
 }
 
+/// 把 `C:\x\a.exe,0` 拆成文件和图标序号。只接受本地磁盘上的文件，网络位置会让系统去登录别人的电脑。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn icon_source(text: &str) -> Option<(PathBuf, i32)> {
+    let text = expand(text.trim());
+    let (file, index) = match text.rsplit_once(',') {
+        Some((f, n)) if n.trim().parse::<i32>().is_ok() => (f, n.trim().parse().ok()?),
+        _ => (text.as_str(), 0),
+    };
+    let path = PathBuf::from(file.trim().trim_matches('"'));
+    let local = path.is_absolute() && !path.to_string_lossy().starts_with(r"\\");
+    local.then_some((path, index))
+}
+
+/// 选择保存位置，可以存成网页或表格。
+pub fn pick_save(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return rfd::FileDialog::new()
+        .set_title("保存清单")
+        .add_filter("网页", &["html"])
+        .add_filter("表格（Excel、WPS）", &["csv"])
+        .set_file_name(format!("{name}.html"))
+        .save_file();
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 pub use imp::{
-    DirGuard, can_elevate, drives, empty_recycle_bin, environment, in_use, is_elevated,
-    open_volume, prepare_process, recycle_bin, restart_elevated, run_uninstaller, running,
+    DirGuard, can_elevate, drives, empty_recycle_bin, environment, icon, in_use, is_elevated,
+    open_volume, prepare_process, processes, recycle_bin, restart_elevated, running_in,
     set_context_menu, set_folder_icon, update_pending,
 };
+#[cfg(windows)]
+pub use imp::{uninstall_command, wide, wide_path};
 
 /// 解析掉路径里的联接点和短文件名，得到真实位置。网络位置返回 `None`。
 pub fn real_path(path: &Path) -> Option<PathBuf> {
@@ -195,34 +226,71 @@ pub fn clear_folder_icon(dir: &Path) {
 }
 
 /// 从命令行里取出程序路径，例如 `"C:\x\a.exe" -run` 或 `C:\x\a.exe,0`。
-#[cfg_attr(not(windows), allow(dead_code))]
-fn program_in(command: &str) -> Option<PathBuf> {
+pub fn program_in(command: &str) -> Option<PathBuf> {
     split_command(command).map(|c| c.0)
 }
 
 /// 把命令行拆成程序路径和参数。
-#[cfg_attr(not(windows), allow(dead_code))]
-fn split_command(command: &str) -> Option<(PathBuf, &str)> {
+pub fn split_command(command: &str) -> Option<(PathBuf, &str)> {
     let c = command.trim().trim_start_matches(r"\??\");
     let (program, args) = match c.strip_prefix('"') {
         Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
         None => c.split_at_checked(c.to_ascii_lowercase().find(".exe")? + 4)?,
     };
-    // `%ProgramFiles%\...` 这类写法先展开环境变量。
-    let program = match program.strip_prefix('%').and_then(|r| r.split_once('%')) {
-        Some((var, rest)) => format!("{}{rest}", std::env::var(var).ok()?),
-        None => program.to_owned(),
-    };
-    let p = PathBuf::from(program);
+    let p = PathBuf::from(expand(program));
     p.is_absolute().then_some((p, args.trim()))
+}
+
+/// 展开 `%ProgramFiles%\...` 这类写法里的环境变量，不认识的原样保留。
+pub fn expand(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, tail)) = rest.split_once('%') {
+        out.push_str(before);
+        match tail.split_once('%') {
+            Some((var, after)) if !var.is_empty() && std::env::var(var).is_ok() => {
+                out.push_str(&std::env::var(var).unwrap_or_default());
+                rest = after;
+            }
+            _ => {
+                out.push('%');
+                rest = tail;
+            }
+        }
+    }
+    out + rest
+}
+
+/// 用浏览器打开网址。网址可能来自软件自己的登记，只接受普通网页。
+pub fn open_url(url: &str) -> Result<(), String> {
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if !web || url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"') {
+        return Err("网址不正确".into());
+    }
+    open(Path::new(url))
+}
+
+/// 一个正在运行的进程。
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub id: u32,
+    pub parent: u32,
+    /// 程序文件名，小写。
+    pub name: String,
+}
+
+/// 正在运行的程序文件名，小写。
+pub fn running() -> std::collections::HashSet<String> {
+    processes().into_iter().map(|p| p.name).collect()
 }
 
 #[cfg(windows)]
 mod imp {
     use super::*;
     use crate::category::Category;
-    use crate::software::{self, Environment, Holder, Registered};
-    use std::collections::HashSet;
+    use crate::software::{self, Environment, Holder, Origin, Registered, Shortcut};
+    use crate::uninstall::{self, Hive};
+    use chrono::NaiveDate;
     use std::fs::{self, File};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -230,6 +298,10 @@ mod imp {
     use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    };
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS,
         TOKEN_QUERY, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
@@ -246,22 +318,27 @@ mod imp {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::Shell::{
         SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHQUERYRBINFO,
         SHQueryRecycleBinW, ShellExecuteW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DI_NORMAL, DestroyIcon, DrawIconEx, HICON, PrivateExtractIconsW, SW_SHOWNORMAL,
+    };
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
 
-    fn wide(s: &str) -> Vec<u16> {
+    pub fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
 
     /// 超过 260 个字符的路径需要 `\\?\` 前缀才能传给 Win32 API。
-    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
         let abs = std::path::absolute(path)?;
         let mut w: Vec<u16> = abs.as_os_str().encode_wide().collect();
         let starts = |p: &str| w.iter().copied().take(p.len()).eq(p.encode_utf16());
@@ -388,7 +465,7 @@ mod imp {
     }
 
     /// 把注册表里的卸载命令拆成程序和参数，形如 `"C:\x\unins000.exe" /S` 或 `MsiExec.exe /I{…}`。
-    pub(super) fn uninstall_command(command: &str) -> Option<(PathBuf, String)> {
+    pub fn uninstall_command(command: &str) -> Option<(PathBuf, String)> {
         let command = command.trim();
         if !command.to_ascii_lowercase().starts_with("msiexec") {
             return split_command(command).map(|(p, a)| (p, a.to_owned()));
@@ -401,18 +478,9 @@ mod imp {
         Some((msi, format!("/X{code}")))
     }
 
-    /// 运行软件自带的卸载程序。
-    pub fn run_uninstaller(command: &str) -> Result<(), String> {
-        let (program, args) = uninstall_command(command).ok_or("卸载命令无法识别")?;
-        if !program.is_file() {
-            return Err(format!("找不到卸载程序 {}", program.display()));
-        }
-        shell_execute(None, &program, &args).map_err(|e| format!("无法启动卸载程序：{e}"))
-    }
-
-    /// 正在运行的程序文件名，小写。
-    pub fn running() -> HashSet<String> {
-        let mut out = HashSet::new();
+    /// 正在运行的全部进程。
+    pub fn processes() -> Vec<Process> {
+        let mut out = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
@@ -422,12 +490,111 @@ mod imp {
             e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             let mut more = Process32FirstW(snap, &mut e);
             while more != 0 {
-                out.insert(from_wide(&e.szExeFile).to_lowercase());
+                out.push(Process {
+                    id: e.th32ProcessID,
+                    parent: e.th32ParentProcessID,
+                    name: from_wide(&e.szExeFile).to_lowercase(),
+                });
                 more = Process32NextW(snap, &mut e);
             }
             CloseHandle(snap);
         }
         out
+    }
+
+    /// 从这个文件夹里启动、还在运行的一个程序。
+    pub fn running_in(dir: &Path) -> Option<String> {
+        processes().into_iter().find_map(|p| {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.id);
+                if h.is_null() {
+                    return None;
+                }
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(h);
+                ok
+            };
+            let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            (ok != 0 && is_within(&path, dir)).then_some(p.name)
+        })
+    }
+
+    /// 取出图标，返回预乘透明度的 RGBA，边长是 `size` 像素。
+    pub fn icon(source: &str, size: usize) -> Option<Vec<u8>> {
+        let (path, index) = icon_source(source)?;
+        let text = path.to_string_lossy();
+        let mut file = [0u16; 260];
+        let name: Vec<u16> = text.encode_utf16().collect();
+        file.get_mut(..name.len())?.copy_from_slice(&name);
+        // 结尾要留一个 0。
+        if name.len() >= file.len() {
+            return None;
+        }
+        let side = size as i32;
+        unsafe {
+            let mut icon: HICON = null_mut();
+            let n = PrivateExtractIconsW(
+                file.as_ptr(),
+                index,
+                side,
+                side,
+                &mut icon,
+                null_mut(),
+                1,
+                0,
+            );
+            if n == 0 || n == u32::MAX || icon.is_null() {
+                return None;
+            }
+            // 分别画在黑底和白底上，两次的差别就是透明度。旧式图标没有透明通道，这样也能得到。
+            let dark = draw_icon(icon, side, 0);
+            let light = draw_icon(icon, side, 0xFF);
+            DestroyIcon(icon);
+            let (dark, light) = (dark?, light?);
+            let pixels = dark.chunks_exact(4).zip(light.chunks_exact(4));
+            Some(
+                pixels
+                    .flat_map(|(d, l)| {
+                        let alpha = 255 - l[1].saturating_sub(d[1]);
+                        [d[2].min(alpha), d[1].min(alpha), d[0].min(alpha), alpha]
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    unsafe fn draw_icon(icon: HICON, side: i32, background: u8) -> Option<Vec<u8>> {
+        unsafe {
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = side;
+            // 负数表示从上到下。
+            info.bmiHeader.biHeight = -side;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = null_mut();
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let len = (side * side * 4) as usize;
+            std::ptr::write_bytes(bits.cast::<u8>(), background, len);
+            let old = SelectObject(dc, bitmap);
+            let ok = DrawIconEx(dc, 0, 0, icon, side, side, 0, null_mut(), DI_NORMAL);
+            GdiFlush();
+            let out = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            (ok != 0).then_some(out)
+        }
     }
 
     /// 回收站里的 (项数, 字节数)，包含所有磁盘。
@@ -638,54 +805,81 @@ mod imp {
     fn installed() -> Vec<Registered> {
         const UNINSTALL: &str = r"Microsoft\Windows\CurrentVersion\Uninstall";
         let sources = [
-            (LOCAL_MACHINE, format!(r"SOFTWARE\{UNINSTALL}"), true),
             (
                 LOCAL_MACHINE,
-                format!(r"SOFTWARE\WOW6432Node\{UNINSTALL}"),
-                true,
+                Hive::Machine,
+                format!(r"SOFTWARE\{UNINSTALL}"),
             ),
-            (CURRENT_USER, format!(r"SOFTWARE\{UNINSTALL}"), false),
+            (
+                LOCAL_MACHINE,
+                Hive::Machine,
+                format!(r"SOFTWARE\WOW6432Node\{UNINSTALL}"),
+            ),
+            (CURRENT_USER, Hive::User, format!(r"SOFTWARE\{UNINSTALL}")),
         ];
         let mut out = Vec::new();
-        for (root, path, trusted) in sources {
-            for (_, k) in subkeys(root, &path) {
-                let text = |n: &str| k.get_string(n).unwrap_or_default().trim().to_owned();
-                let name = text("DisplayName");
-                // 系统组件和补丁不会出现在“已安装的应用”里，这里同样略过。
-                if name.is_empty()
-                    || k.get_u32("SystemComponent").unwrap_or(0) == 1
-                    || !text("ParentKeyName").is_empty()
-                {
-                    continue;
-                }
-                let given = PathBuf::from(text("InstallLocation").trim_matches('"'));
-                let usable = |p: &PathBuf| p.is_absolute() && p.parent().is_some();
-                let location = Some(given).filter(usable).or_else(|| {
-                    // 很多软件不写安装位置，从图标或卸载程序所在的文件夹推断。
-                    ["DisplayIcon", "UninstallString"]
-                        .iter()
-                        .filter_map(|n| program_in(&text(n)))
-                        .filter_map(|p| p.parent().map(Path::to_owned))
-                        .filter(usable)
-                        .find(|p| {
-                            let windows = std::env::var_os("SystemRoot").unwrap_or_default();
-                            !is_within(p, Path::new(&windows))
-                                && !p.iter().any(|c| c.eq_ignore_ascii_case("Package Cache"))
-                        })
-                });
-                out.push(Registered {
-                    uninstall: Some(text("UninstallString"))
-                        // 当前用户的登记项任何程序都能改写，不拿来直接运行。
-                        .filter(|c| trusted && !c.is_empty()),
-                    name,
-                    version: text("DisplayVersion"),
-                    publisher: text("Publisher"),
-                    location,
-                    size: k.get_u32("EstimatedSize").unwrap_or(0) as u64 * 1024,
-                });
+        for (root, hive, path) in sources {
+            for (id, k) in subkeys(root, &path) {
+                let trusted = hive == Hive::Machine;
+                let entry = uninstall::Key::new(hive, format!(r"{path}\{id}"));
+                out.extend(registered(&k, entry, trusted));
             }
         }
         out
+    }
+
+    fn registered(k: &Key, entry: uninstall::Key, trusted: bool) -> Option<Registered> {
+        let text = |n: &str| k.get_string(n).unwrap_or_default().trim().to_owned();
+        let some = |n: &str| Some(text(n)).filter(|t| !t.is_empty());
+        let name = some("DisplayName")?;
+        let given = PathBuf::from(text("InstallLocation").trim_matches('"'));
+        let usable = |p: &PathBuf| p.is_absolute() && p.parent().is_some();
+        let location = Some(given).filter(usable).or_else(|| {
+            // 很多软件不写安装位置，从图标或卸载程序所在的文件夹推断。
+            ["DisplayIcon", "UninstallString"]
+                .iter()
+                .filter_map(|n| program_in(&text(n)))
+                .filter_map(|p| p.parent().map(Path::to_owned))
+                .filter(usable)
+                .find(|p| {
+                    let windows = std::env::var_os("SystemRoot").unwrap_or_default();
+                    !is_within(p, Path::new(&windows))
+                        && !p.iter().any(|c| c.eq_ignore_ascii_case("Package Cache"))
+                })
+        });
+        let msi = k.get_u32("WindowsInstaller").unwrap_or(0) == 1;
+        let uninstall = some("UninstallString");
+        // 由 Windows Installer 安装的，都能只显示进度、不问问题地卸载。
+        let product = uninstall.as_deref().filter(|_| msi);
+        let product = product
+            .and_then(uninstall_command)
+            .filter(|(p, _)| p.ends_with("msiexec.exe"))
+            .map(|(p, a)| format!("\"{}\" {a} /passive /norestart", p.display()));
+        let date = NaiveDate::parse_from_str(&text("InstallDate"), "%Y%m%d").ok();
+        Some(Registered {
+            quiet: product.or_else(|| some("QuietUninstallString")),
+            uninstall,
+            name,
+            version: text("DisplayVersion"),
+            publisher: text("Publisher"),
+            size: k.get_u32("EstimatedSize").unwrap_or(0) as u64 * 1024,
+            trusted,
+            // 系统组件和补丁不会出现在“已安装的应用”里，这里同样不列出来。
+            hidden: k.get_u32("SystemComponent").unwrap_or(0) == 1
+                || some("ParentKeyName").is_some(),
+            installed: date.or_else(|| created(location.as_deref()?)),
+            website: some("URLInfoAbout")
+                .or_else(|| some("HelpLink"))
+                .filter(|u| u.starts_with("http")),
+            icon: some("DisplayIcon"),
+            origin: Origin::Registry(entry),
+            location,
+        })
+    }
+
+    fn created(dir: &Path) -> Option<NaiveDate> {
+        let time = fs::metadata(dir).ok()?.created().ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(time).date_naive())
     }
 
     fn holders() -> Vec<(PathBuf, Holder)> {
@@ -712,7 +906,7 @@ mod imp {
         out
     }
 
-    fn shortcuts() -> Vec<(String, PathBuf)> {
+    fn shortcuts() -> Vec<Shortcut> {
         let env = |n: &str| std::env::var_os(n).map(PathBuf::from);
         let mut stack: Vec<PathBuf> = [
             dirs::desktop_dir(),
@@ -742,7 +936,11 @@ mod imp {
                     && let Some(target) = software::link_target(&data, ansi)
                 {
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    out.push((name.into_owned(), target));
+                    out.push(Shortcut {
+                        name: name.into_owned(),
+                        target,
+                        file: path,
+                    });
                 }
             }
         }
@@ -756,8 +954,10 @@ mod imp {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         };
+        let mut registered = installed();
+        registered.extend(uninstall::store_apps());
         Environment {
-            registered: installed(),
+            registered,
             holders: holders(),
             shortcuts: shortcuts(),
             windows: dir("SystemRoot"),
@@ -772,6 +972,10 @@ mod imp {
             .into_iter()
             .filter_map(dir)
             .collect(),
+            program_dirs: ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+                .into_iter()
+                .filter_map(dir)
+                .collect(),
         }
     }
 }
@@ -781,7 +985,6 @@ mod imp {
     use super::*;
     use crate::category::Category;
     use crate::software::Environment;
-    use std::collections::HashSet;
     use std::fs::{self, File};
 
     pub fn prepare_process() {}
@@ -812,12 +1015,16 @@ mod imp {
         false
     }
 
-    pub fn run_uninstaller(_command: &str) -> Result<(), String> {
-        Err("只能在 Windows 上卸载软件".into())
+    pub fn processes() -> Vec<Process> {
+        Vec::new()
     }
 
-    pub fn running() -> HashSet<String> {
-        HashSet::new()
+    pub fn running_in(_dir: &Path) -> Option<String> {
+        None
+    }
+
+    pub fn icon(_source: &str, _size: usize) -> Option<Vec<u8>> {
+        None
     }
 
     pub fn recycle_bin() -> Option<(u64, u64)> {
@@ -876,6 +1083,35 @@ mod imp {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn expands_variables() {
+        let home = std::env::var("PATH").unwrap();
+        assert_eq!(expand("a%PATH%b%PATH%"), format!("a{home}b{home}"));
+        for same in ["", "100%", "%no such%\\x", "%%", "a%b"] {
+            assert_eq!(expand(same), same);
+        }
+        assert!(open_url("file:///etc").is_err() && open_url("http://a b").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icons() {
+        let go = |t: &str| icon_source(t).map(|(p, n)| (p.to_string_lossy().into_owned(), n));
+        assert_eq!(go(r"C:\a b\x.exe,0"), Some((r"C:\a b\x.exe".into(), 0)));
+        assert_eq!(
+            go(r#""C:\a,b\x.exe",-101"#),
+            Some((r"C:\a,b\x.exe".into(), -101))
+        );
+        assert_eq!(go(r"C:\a,b\x.ico"), Some((r"C:\a,b\x.ico".into(), 0)));
+        assert_eq!(go(r"\\server\x.ico"), None);
+        assert_eq!(go("x.exe"), None);
+        let pixels = icon(r"%SystemRoot%\regedit.exe,0", 32).unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+        let seen = pixels.chunks(4).filter(|p| p[3] > 200).count();
+        assert!((100..1024).contains(&seen), "{seen}");
+        assert!(icon(r"C:\no such file.exe", 32).is_none());
+    }
 
     #[cfg(windows)]
     #[test]

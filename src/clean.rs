@@ -1115,10 +1115,10 @@ fn unchanged(f: &Found) -> bool {
 
 /// 从盘根到当前文件夹，逐层打开并占住，保证路径不会在中途被换成链接。
 #[derive(Default)]
-struct Chain(Vec<(PathBuf, DirGuard)>);
+pub struct Chain(Vec<(PathBuf, DirGuard)>);
 
 impl Chain {
-    fn enter(&mut self, dir: &Path) -> io::Result<()> {
+    pub fn enter(&mut self, dir: &Path) -> io::Result<()> {
         while self.0.last().is_some_and(|(p, _)| !dir.starts_with(p)) {
             self.0.pop();
         }

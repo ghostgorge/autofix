@@ -20,3 +20,4 @@ pub mod search;
 pub mod software;
 pub mod treemap;
 pub mod ui;
+pub mod uninstall;

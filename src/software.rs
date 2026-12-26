@@ -7,6 +7,8 @@ use crate::category::extension;
 use crate::index::{Id, Index, NONE, NewEntry, flag};
 use crate::naming;
 use crate::platform::is_within;
+use crate::uninstall::Key;
+use chrono::NaiveDate;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -36,7 +38,19 @@ pub struct Advice {
     pub tip: String,
 }
 
-/// 注册表“卸载”列表里的一项。
+/// 从哪里得知装了这个软件。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Origin {
+    /// 没有登记，只是一个放着程序的文件夹，也就是绿色软件。
+    #[default]
+    Folder,
+    /// 注册表“卸载”列表里的一项。
+    Registry(Key),
+    /// 微软应用商店的应用，记录包的全名。
+    Store(String),
+}
+
+/// 一个安装好的软件。
 #[derive(Clone, Debug, Default)]
 pub struct Registered {
     pub name: String,
@@ -44,8 +58,29 @@ pub struct Registered {
     pub publisher: String,
     pub location: Option<PathBuf>,
     pub size: u64,
-    /// 软件自带的卸载命令。只有需要管理员权限才能改写的登记项才会填写。
+    /// 软件自带的卸载命令。
     pub uninstall: Option<String>,
+    /// 不需要一步步点击的卸载命令。
+    pub quiet: Option<String>,
+    /// 要管理员权限才能改写它的登记。当前用户的登记任何程序都能改写，其中的命令不能以管理员身份
+    /// 运行，位置也不能尽信。
+    pub trusted: bool,
+    /// 系统组件，不出现在“已安装的应用”里，只用来判断哪些文件夹还有人在用。
+    pub hidden: bool,
+    pub installed: Option<NaiveDate>,
+    pub website: Option<String>,
+    /// 图标所在的文件和序号，例如 `C:\\x\\a.exe,0`。
+    pub icon: Option<String>,
+    pub origin: Origin,
+}
+
+impl Registered {
+    pub fn key(&self) -> Option<&Key> {
+        match &self.origin {
+            Origin::Registry(k) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,16 +89,25 @@ pub enum Holder {
     Startup,
 }
 
+#[derive(Clone, Debug)]
+pub struct Shortcut {
+    pub name: String,
+    pub target: PathBuf,
+    /// 快捷方式文件自己的位置。
+    pub file: PathBuf,
+}
+
 /// 从系统收集到的、记录了软件位置的信息。
 #[derive(Default, Debug)]
 pub struct Environment {
     pub registered: Vec<Registered>,
     pub holders: Vec<(PathBuf, Holder)>,
-    /// (快捷方式名称, 指向的程序)
-    pub shortcuts: Vec<(String, PathBuf)>,
+    pub shortcuts: Vec<Shortcut>,
     pub windows: Option<PathBuf>,
     /// Program Files、ProgramData、AppData 等。
     pub install_dirs: Vec<PathBuf>,
+    /// 其中只放程序的，也就是 Program Files。
+    pub program_dirs: Vec<PathBuf>,
 }
 
 fn has_component(path: &Path, name: &str) -> bool {
@@ -138,8 +182,8 @@ pub fn judge(path: &Path, env: &Environment) -> Advice {
     let links: Vec<&str> = env
         .shortcuts
         .iter()
-        .filter(|(_, target)| is_within(target, path))
-        .map(|(name, _)| name.as_str())
+        .filter(|s| is_within(&s.target, path))
+        .map(|s| s.name.as_str())
         .collect();
     if let Some(first) = links.first() {
         return advice(
@@ -226,6 +270,7 @@ fn is_project_marker(name: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Installed,
+    Store,
     Portable,
     Installer,
     SingleFile,
@@ -235,6 +280,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Installed => "已安装",
+            Kind::Store => "商店应用",
             Kind::Portable => "绿色软件",
             Kind::Installer => "安装包",
             Kind::SingleFile => "单文件程序",
@@ -250,7 +296,8 @@ pub struct Item {
     pub size: u64,
     pub kind: Kind,
     pub advice: Advice,
-    pub uninstall: Option<String>,
+    /// 卸载要用到的信息。安装包和单文件程序没有。
+    pub app: Option<Registered>,
 }
 
 /// 不进入查找的位置：系统、软件自己的目录、隐藏目录、代码项目。
@@ -279,6 +326,29 @@ fn skip_dir(ix: &Index, id: Id, path_known: Option<&Path>, env: &Environment) ->
     })
 }
 
+/// 没有登记图标时，用快捷方式指向的主程序的图标。
+fn shortcut_icon(r: &Registered, env: &Environment) -> Option<String> {
+    let at = r.location.as_deref()?;
+    let mut links = env.shortcuts.iter().filter(|s| is_within(&s.target, at));
+    Some(links.next()?.target.to_string_lossy().into_owned())
+}
+
+/// 绿色软件的主程序：名字和文件夹相同的，没有就取最大的。
+fn main_program(ix: &Index, dir: Id) -> Option<&str> {
+    let folder = ix.name(dir).to_lowercase();
+    let exe = ix.children(dir).filter(|&c| {
+        !ix.get(c).is_dir() && extension(ix.name(c)).is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+    });
+    let best = exe.max_by_key(|&c| {
+        let name = ix.name(c).to_lowercase();
+        (
+            folder.contains(name.trim_end_matches(".exe")),
+            ix.get(c).size,
+        )
+    });
+    best.map(|c| ix.name(c))
+}
+
 /// 盘点电脑上的软件：注册表里已安装的，加上索引中找到的绿色软件和安装包。
 pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
     let shared = crate::platform::common_folders();
@@ -286,7 +356,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
     let mut seen = HashSet::new();
     for r in &env.registered {
         // 32 位和 64 位注册表里可能各有一份。
-        if !seen.insert((r.name.to_lowercase(), r.version.clone())) {
+        if r.hidden || !seen.insert((r.name.to_lowercase(), r.version.clone())) {
             continue;
         }
         let measured = r
@@ -312,9 +382,15 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
             detail,
             path: r.location.clone(),
             size: measured.filter(|s| *s > 0).unwrap_or(r.size),
-            kind: Kind::Installed,
+            kind: match r.origin {
+                Origin::Store(_) => Kind::Store,
+                _ => Kind::Installed,
+            },
             advice,
-            uninstall: r.uninstall.clone(),
+            app: Some(Registered {
+                icon: r.icon.clone().or_else(|| shortcut_icon(r, env)),
+                ..r.clone()
+            }),
         });
     }
 
@@ -333,14 +409,23 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
                 .iter()
                 .any(|r| r.location.as_deref().is_some_and(|l| is_within(&path, l)));
             if !installed {
+                let name = ix.name(dir).to_owned();
                 items.push(Item {
-                    name: ix.name(dir).to_owned(),
                     detail: String::new(),
                     size: ix.get(dir).size,
                     kind: Kind::Portable,
                     advice: judge(&path, env),
+                    app: Some(Registered {
+                        name: name.clone(),
+                        location: Some(path.clone()),
+                        size: ix.get(dir).size,
+                        trusted: true,
+                        icon: main_program(ix, dir)
+                            .map(|n| path.join(n).to_string_lossy().into_owned()),
+                        ..Default::default()
+                    }),
+                    name,
                     path: Some(path),
-                    uninstall: None,
                 });
             }
             continue;
@@ -377,7 +462,7 @@ pub fn survey(ix: &Index, env: &Environment) -> Vec<Item> {
                     Kind::SingleFile
                 },
                 advice,
-                uninstall: None,
+                app: None,
             });
         }
     }
@@ -490,9 +575,14 @@ mod tests {
                 (p("/Apps/srv/agent.exe"), Holder::Service),
                 (p("/Apps/tray/tray.exe"), Holder::Startup),
             ],
-            shortcuts: vec![("画图工具".into(), p("/Apps/paint/paint.exe"))],
+            shortcuts: vec![Shortcut {
+                name: "画图工具".into(),
+                target: p("/Apps/paint/paint.exe"),
+                file: p("/Desktop/画图工具.lnk"),
+            }],
             windows: Some(p("/Windows")),
             install_dirs: vec![p("/Program Files")],
+            program_dirs: vec![p("/Program Files")],
         }
     }
 

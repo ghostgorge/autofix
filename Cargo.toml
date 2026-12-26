@@ -1,6 +1,6 @@
 [package]
 name = "autofix"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "极速文件搜索、磁盘空间可视化与文件自动整理工具"
 
@@ -38,16 +38,21 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate-flate
 # 没有可用的 OpenGL 驱动时改用 DirectX，见 main.rs。
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
 rfd = "0.18.0"
+# 只用来列出和卸载微软商店的应用。
+windows = { version = "0.62.2", features = ["ApplicationModel", "Foundation_Collections", "Management_Deployment"] }
 windows-registry = "0.101.0"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

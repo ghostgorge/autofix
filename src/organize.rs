@@ -1612,7 +1612,11 @@ mod tests {
                     location: Some(src.join("installed")),
                     ..Default::default()
                 }],
-                shortcuts: vec![("U".into(), src.join("used/used.exe"))],
+                shortcuts: vec![software::Shortcut {
+                    name: "U".into(),
+                    target: src.join("used/used.exe"),
+                    file: src.join("U.lnk"),
+                }],
                 ..Default::default()
             }));
             let before = tree(&t);
