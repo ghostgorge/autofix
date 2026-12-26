@@ -240,6 +240,15 @@ pub fn clear_folder_icon(dir: &Path) {
     });
     if ours && std::fs::remove_file(&ini).is_ok() {
         imp::unmark_folder(dir);
+        // 别的程序正开着它时，要等对方关闭才真正消失，在那之前文件夹删不掉。
+        let gone =
+            || matches!(ini.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        for _ in 0..20 {
+            if gone() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
