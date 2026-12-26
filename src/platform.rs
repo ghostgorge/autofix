@@ -42,6 +42,16 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     is_within(a, b) && is_within(b, a)
 }
 
+/// 右下角通知的结果。
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Notice {
+    /// 系统接受了。
+    pub added: bool,
+    /// 真的弹出来过；用户关掉通知或打开勿扰时不会弹。
+    pub shown: bool,
+    pub clicked: bool,
+}
+
 /// 整理功能不允许触碰的位置，返回原因。
 pub fn protected_reason(path: &Path) -> Option<&'static str> {
     if path.parent().is_none() {
@@ -734,27 +744,37 @@ mod imp {
         done.map_err(|_| "没能登记计划任务，可能被安全软件拦住了，或需要管理员权限".into())
     }
 
-    /// 在右下角显示通知，等它消失。返回用户有没有点它。
-    pub fn notify(title: &str, text: &str) -> bool {
-        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    /// 在右下角显示通知，等它消失。
+    pub fn notify(title: &str, text: &str) -> Notice {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         use windows_sys::Win32::UI::Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
-            NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
             PM_REMOVE, PeekMessageW, RegisterClassW, WM_APP, WNDCLASSW,
         };
         const SIGNAL: u32 = WM_APP + 1;
-        /// 用户点了通知或通知消失时收到的消息。
-        static ANSWER: AtomicU32 = AtomicU32::new(0);
+        static SHOWN: AtomicBool = AtomicBool::new(false);
+        static CLICKED: AtomicBool = AtomicBool::new(false);
+        static ENDED: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn receive(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> LRESULT {
-            let what = b as u32 & 0xFFFF;
-            if m == SIGNAL && matches!(what, NIN_BALLOONUSERCLICK | NIN_BALLOONTIMEOUT) {
-                ANSWER.store(what, Relaxed);
+            if m == SIGNAL {
+                match b as u32 & 0xFFFF {
+                    NIN_BALLOONSHOW => SHOWN.store(true, Relaxed),
+                    NIN_BALLOONUSERCLICK => CLICKED.store(true, Relaxed),
+                    NIN_BALLOONTIMEOUT => ENDED.store(true, Relaxed),
+                    _ => {}
+                }
             }
             unsafe { DefWindowProcW(w, m, a, b) }
         }
+        for flag in [&SHOWN, &CLICKED, &ENDED] {
+            flag.store(false, Relaxed);
+        }
+        let mut notice = Notice::default();
         let class = wide("autofix-notify");
         let exe = std::env::current_exe().unwrap_or_default();
         let copy = |to: &mut [u16], s: &str| {
@@ -784,7 +804,7 @@ mod imp {
                 null(),
             );
             if window.is_null() {
-                return false;
+                return notice;
             }
             let mut file = [0u16; 260];
             copy(&mut file, &exe.to_string_lossy());
@@ -803,7 +823,9 @@ mod imp {
             copy(&mut data.szInfo, text);
             if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
                 let begin = std::time::Instant::now();
-                while ANSWER.load(Relaxed) == 0 && begin.elapsed().as_secs() < 15 {
+                // 撤掉图标，通知也会跟着消失。系统有时一开始就说已经结束，所以至少留 8 秒。
+                let over = |secs| secs >= 15 || (secs >= 8 && ENDED.load(Relaxed));
+                while !CLICKED.load(Relaxed) && !over(begin.elapsed().as_secs()) {
                     let mut m: MSG = std::mem::zeroed();
                     while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                         DispatchMessageW(&m);
@@ -811,12 +833,15 @@ mod imp {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 Shell_NotifyIconW(NIM_DELETE, &data);
+                notice.added = true;
+                notice.shown = SHOWN.load(Relaxed);
+                notice.clicked = CLICKED.load(Relaxed);
             }
             if !icon.is_null() {
                 DestroyIcon(icon);
             }
             DestroyWindow(window);
-            ANSWER.load(Relaxed) == NIN_BALLOONUSERCLICK
+            notice
         }
     }
 
@@ -1279,8 +1304,8 @@ mod imp {
         Err("只能在 Windows 上使用".into())
     }
 
-    pub fn notify(_title: &str, _text: &str) -> bool {
-        false
+    pub fn notify(_title: &str, _text: &str) -> Notice {
+        Notice::default()
     }
 
     pub fn in_use(_path: &Path) -> bool {

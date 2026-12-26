@@ -234,7 +234,7 @@ pub fn background() {
             "放进了 {}。点这里查看，可以在 autofix 里撤销。",
             to.display()
         );
-        if platform::notify(&format!("归类了 {n} 个新下载的文件"), &text) {
+        if platform::notify(&format!("归类了 {n} 个新下载的文件"), &text).clicked {
             let _ = platform::open(&to);
         }
     }

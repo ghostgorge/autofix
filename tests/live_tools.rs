@@ -277,20 +277,17 @@ fn new_downloads_are_sorted_in_the_background() {
     c.auto = Default::default();
     c.save().unwrap();
 
-    // 构建用的机器可能没有任务栏，这时登记图标会失败并立刻返回。
     let bar = "Add-Type -Name U -Namespace W -MemberDefinition \
         '[DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] \
         public static extern System.IntPtr FindWindow(string c, string t);'; \
         [W.U]::FindWindow('Shell_TrayWnd', [NullString]::Value)";
     let taskbar = || cmd("powershell", &["-NoProfile", "-Command", bar]);
-    for round in 0..2 {
-        let bar = taskbar();
-        let begin = Instant::now();
-        platform::notify("归类了 2 个新下载的文件", "测试通知");
-        println!("任务栏 {}　通知显示了 {:?}", bar.trim(), begin.elapsed());
-        if round == 0 {
-            let _ = Command::new("explorer").spawn();
-            std::thread::sleep(Duration::from_secs(15));
-        }
-    }
+    let begin = Instant::now();
+    let notice = platform::notify("归类了 2 个新下载的文件", "测试通知");
+    let took = begin.elapsed();
+    println!("任务栏 {}　通知 {notice:?} {took:?}", taskbar().trim());
+    let push = r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications";
+    let push = Command::new("reg").args(["query", push]).output().unwrap();
+    println!("通知设置 {}", String::from_utf8_lossy(&push.stdout));
+    assert!(notice.added && took >= Duration::from_secs(8));
 }
