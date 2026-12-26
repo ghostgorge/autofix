@@ -68,6 +68,9 @@ jobs:
             windows-
       - name: 在真实系统上卸载并清理残留
         run: cargo test --release --test live_uninstall -- --ignored --nocapture --test-threads 1
+      - name: 开机启动和占用查询
+        if: always()
+        run: cargo test --release --test live_tools -- --ignored --nocapture --test-threads 1
 
   ntfs:
     runs-on: ubuntu-latest

@@ -1,4 +1,5 @@
 use super::search_view::chip;
+use super::startup_view::StartupView;
 use super::uninstall_view::UninstallView;
 use super::{Action, Env, empty_state, format, theme};
 use crate::engine::Phase;
@@ -31,9 +32,18 @@ pub struct SoftwareView {
     checked: HashSet<PathBuf>,
     focus: Option<usize>,
     dest: String,
-    /// 在看“移动和归拢”，否则是“卸载”。
-    moving: bool,
+    mode: Mode,
     uninstall: UninstallView,
+    pub startup: StartupView,
+}
+
+/// 软件页的几个部分。
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Mode {
+    #[default]
+    Uninstall,
+    Startup,
+    Move,
 }
 
 fn verdict_color(v: Verdict) -> Color32 {
@@ -102,8 +112,18 @@ impl SoftwareView {
                 items: Some(items.clone()),
             };
             ctx.request_repaint();
-            load_icons(&items);
+            let icons = items.iter().filter_map(|i| i.app.as_ref()?.icon.clone());
+            load_icons(icons.collect());
         });
+    }
+
+    /// 切到“开机启动”。
+    pub fn show_startup(&mut self) {
+        self.mode = Mode::Startup;
+    }
+
+    pub fn on_startup(&self) -> bool {
+        self.mode == Mode::Startup
     }
 
     pub fn show(&mut self, ui: &mut Ui, env: &mut Env<'_>) -> Option<Plan> {
@@ -124,6 +144,13 @@ impl SoftwareView {
             }
             None if ready && !running => self.start(ui, env),
             _ => {}
+        }
+        if self.mode == Mode::Startup && !self.uninstall.busy() {
+            self.startup.ensure(ui.ctx());
+            self.filters(ui, env, running);
+            ui.add_space(4.0);
+            self.startup.show(ui, env);
+            return None;
         }
         if self.survey.lock().items.is_none() {
             empty_state(
@@ -146,7 +173,7 @@ impl SoftwareView {
         }
         self.filters(ui, env, running);
         ui.add_space(4.0);
-        if !self.moving {
+        if self.mode == Mode::Uninstall {
             self.uninstall.show_list(ui, env, &self.items);
             return None;
         }
@@ -176,17 +203,21 @@ impl SoftwareView {
 
     fn filters(&mut self, ui: &mut Ui, env: &mut Env<'_>, running: bool) {
         ui.horizontal_wrapped(|ui| {
-            for (moving, label) in [(false, "卸载"), (true, "移动和归拢")] {
-                let on = self.moving == moving;
+            for (mode, label) in [
+                (Mode::Uninstall, "卸载"),
+                (Mode::Startup, "开机启动"),
+                (Mode::Move, "移动和归拢"),
+            ] {
+                let on = self.mode == mode;
                 if ui.selectable_label(on, theme::title(label, 14.0)).clicked() {
-                    self.moving = moving;
+                    self.mode = mode;
                 }
             }
             ui.separator();
-            if self.moving {
-                self.move_filters(ui);
-            } else {
-                self.uninstall.filters(ui, env, &self.items);
+            match self.mode {
+                Mode::Uninstall => self.uninstall.filters(ui, env, &self.items),
+                Mode::Startup => return self.startup.filters(ui),
+                Mode::Move => self.move_filters(ui),
             }
             if running {
                 ui.add(Spinner::new().size(16.0));
@@ -387,10 +418,11 @@ impl SoftwareView {
 
     pub fn dialog(&mut self, ctx: &egui::Context, elevated: bool, actions: &mut Vec<Action>) {
         self.uninstall.dialog(ctx, elevated, actions);
+        self.startup.dialog(ctx);
     }
 
     pub fn dialog_open(&self) -> bool {
-        self.uninstall.dialog_open()
+        self.uninstall.dialog_open() || self.startup.dialog_open()
     }
 
     pub fn finish(&self) {

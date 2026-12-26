@@ -31,7 +31,7 @@ impl SettingsView {
                         );
                     let mut menu = env.config.context_menu;
                     if ui
-                        .checkbox(&mut menu, "在资源管理器的文件夹右键菜单里显示")
+                        .checkbox(&mut menu, "在资源管理器的右键菜单里显示")
                         .changed()
                     {
                         match crate::platform::set_context_menu(menu) {

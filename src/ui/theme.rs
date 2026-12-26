@@ -102,6 +102,38 @@ pub fn primary(ui: &mut egui::Ui, enabled: bool, text: &str, width: f32) -> egui
     .inner
 }
 
+/// 开关。只画出状态，由调用的地方决定点了之后做什么。
+pub fn switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, r) = ui.allocate_exact_size(vec2(36.0, 20.0), sense);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, ""));
+    let v = ui.visuals();
+    let dark = v.dark_mode;
+    let (mut fill, mut knob) = if on {
+        (accent(dark), Color32::WHITE)
+    } else {
+        (track(dark), v.weak_text_color())
+    };
+    if !enabled {
+        fill = fill.gamma_multiply(0.5);
+        knob = knob.gamma_multiply(0.7);
+    }
+    let how = ui.ctx().animate_bool_responsive(r.id, on);
+    let x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), how);
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, fill);
+    p.circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
+    if enabled {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
+    }
+}
+
 /// 对话框四周留出足够的空白。
 pub fn dialog(ctx: &egui::Context, id: &str) -> egui::Modal {
     egui::Modal::new(egui::Id::unique(id))

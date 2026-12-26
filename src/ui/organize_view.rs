@@ -613,7 +613,13 @@ impl OrganizeView {
                     .max_height(180.0)
                     .show(ui, |ui| {
                         for (p, why) in failed {
-                            ui.add(Label::new(format!("{why}　{}", p.display())).truncate());
+                            ui.horizontal(|ui| {
+                                if why == organize::IN_USE && ui.small_button("谁在用？").clicked()
+                                {
+                                    env.actions.push(Action::Who(vec![p.clone()]));
+                                }
+                                ui.add(Label::new(format!("{why}　{}", p.display())).truncate());
+                            });
                         }
                     });
             }

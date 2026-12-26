@@ -1233,13 +1233,16 @@ fn copy_is_redundant(from: &Path, to: &Path) -> bool {
         && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if x == y)
 }
 
+/// 文件被占用时的说明。
+pub const IN_USE: &str = "正被其他程序使用";
+
 fn explain(e: &anyhow::Error) -> String {
     let Some(io) = e.downcast_ref::<io::Error>() else {
         return e.to_string();
     };
     // 32 和 33 是 Windows 的“文件被占用”。
     match (io.kind(), io.raw_os_error()) {
-        (_, Some(32 | 33)) if cfg!(windows) => "正被其他程序使用，请先关闭相关软件".into(),
+        (_, Some(32 | 33)) if cfg!(windows) => IN_USE.into(),
         (io::ErrorKind::NotFound, _) => "文件已不存在".into(),
         (io::ErrorKind::PermissionDenied, _) => "没有权限".into(),
         (io::ErrorKind::StorageFull, _) => "目标磁盘空间不足".into(),

@@ -3,11 +3,13 @@
 mod clean_view;
 mod format;
 mod home_view;
+mod locks_view;
 mod organize_view;
 mod search_view;
 mod settings;
 mod software_view;
 mod space_view;
+mod startup_view;
 mod task;
 mod theme;
 mod uninstall_view;
@@ -16,7 +18,9 @@ use crate::config::{self, Config};
 use crate::engine::{Engine, Phase, Shared};
 use crate::index::{Id, Index};
 use crate::launch::{self, Launch};
+use crate::locks;
 use crate::platform::{self, Drive};
+use crate::scan::Progress;
 use crate::search::Searcher;
 use clean_view::CleanView;
 use eframe::egui::{
@@ -24,6 +28,7 @@ use eframe::egui::{
     RichText, Sense, Spinner, Ui, vec2,
 };
 use home_view::HomeView;
+use locks_view::LocksView;
 use organize_view::OrganizeView;
 use parking_lot::Mutex;
 use search_view::SearchView;
@@ -72,6 +77,10 @@ enum Action {
     Twins,
     /// 切到清理页并展开这些项目。
     Review(&'static [&'static str]),
+    /// 切到软件页的“开机启动”。
+    Startup,
+    /// 查看被谁占用。没有指定时让用户选择。
+    Who(Vec<PathBuf>),
     /// 用浏览器打开网页。
     Web(String),
     /// 在注册表编辑器里查看。
@@ -143,6 +152,9 @@ pub struct App {
     settings: SettingsView,
     toaster: Toaster,
     confirm_trash: Option<Vec<PathBuf>>,
+    locks: LocksView,
+    /// 删除失败，因为有程序正在使用。由后台线程写入。
+    in_use: Arc<Mutex<Option<Vec<PathBuf>>>>,
     launch: Launch,
     drives: Vec<Drive>,
     drives_checked: Instant,
@@ -182,6 +194,8 @@ impl App {
             config,
             tab: Tab::Home,
             confirm_trash: None,
+            locks: LocksView::default(),
+            in_use: Arc::default(),
             launch: launch.clone(),
             drives: platform::drives(),
             drives_checked: Instant::now(),
@@ -197,6 +211,14 @@ impl App {
                 app.tab = Tab::Space;
             }
             Some(launch::Task::Software) => app.tab = Tab::Software,
+            Some(launch::Task::Startup) => {
+                app.software.show_startup();
+                app.tab = Tab::Software;
+            }
+            Some(launch::Task::Who(p)) => {
+                let ctx = app.toaster.ctx.clone();
+                app.locks.show_for(&ctx, vec![p], None);
+            }
             None => {}
         }
         app
@@ -337,6 +359,11 @@ impl App {
                 self.clean.show_items(ids);
                 self.tab = Tab::Clean;
             }
+            Action::Startup => {
+                self.software.show_startup();
+                self.tab = Tab::Software;
+            }
+            Action::Who(list) => self.locks.show_for(ctx, list, None),
             Action::Web(url) => self
                 .toaster
                 .run(move || platform::open_url(&url).map(|_| None)),
@@ -350,6 +377,7 @@ impl App {
                     directx: false,
                     // 从软件页提升权限时，打开后还回到这里。
                     task: match self.tab {
+                        Tab::Software if self.software.on_startup() => Some(launch::Task::Startup),
                         Tab::Software => Some(launch::Task::Software),
                         _ => self.launch.task.clone(),
                     },
@@ -407,9 +435,19 @@ impl App {
         });
         if yes {
             let list = self.confirm_trash.take().unwrap();
+            let slot = self.in_use.clone();
             self.toaster.run(move || {
-                platform::move_to_trash(&list)?;
-                Ok(Some(format!("已把 {} 项移到回收站", list.len())))
+                let n = list.len();
+                let Err(e) = platform::move_to_trash(&list) else {
+                    return Ok(Some(format!("已把 {n} 项移到回收站")));
+                };
+                // 已经移走的不用再查。
+                let left: Vec<_> = list.into_iter().filter(|p| p.exists()).collect();
+                if locks::find(&left, &Progress::default()).holders.is_empty() {
+                    return Err(e);
+                }
+                *slot.lock() = Some(left);
+                Ok(None)
             });
         } else if close || response.should_close() {
             self.confirm_trash = None;
@@ -486,6 +524,7 @@ impl eframe::App for App {
         let modal = self.confirm_trash.is_some()
             || self.software.dialog_open()
             || self.clean.dialog_open()
+            || self.locks.is_open()
             || self.settings.open;
         CentralPanel::default()
             .frame(side.inner_margin(Margin::symmetric(12, 8)))
@@ -501,7 +540,11 @@ impl eframe::App for App {
                     self.home.invalidate();
                 }
                 match self.tab {
-                    Tab::Home => self.home.show(ui, &mut env, &mut self.clean),
+                    Tab::Home => {
+                        self.software.startup.ensure(ui.ctx());
+                        let startup = self.software.startup.count();
+                        self.home.show(ui, &mut env, &mut self.clean, startup);
+                    }
                     Tab::Clean => self.clean.show(ui, &mut env),
                     Tab::Search => self.search.show(ui, &mut env, !modal),
                     Tab::Space => self.space.show(ui, &mut env, !modal),
@@ -529,6 +572,12 @@ impl eframe::App for App {
             },
         );
         self.confirm_dialog(&ctx);
+        let in_use = self.in_use.lock().take();
+        if let Some(list) = in_use {
+            let note = "没能移到回收站，因为有程序正在使用".into();
+            self.locks.show_for(&ctx, list, Some(note));
+        }
+        self.locks.show(&ctx, self.elevated, &mut actions);
         self.software.dialog(&ctx, self.elevated, &mut actions);
         self.clean.confirm_dialog(&ctx);
         for a in actions {
@@ -584,6 +633,10 @@ fn file_menu(ui: &mut Ui, ix: &Index, ids: &[Id], actions: &mut Vec<Action>) {
     }
     if ui.button("复制路径").clicked() {
         actions.push(Action::CopyPaths(paths()));
+        ui.close();
+    }
+    if cfg!(windows) && ui.button("查看被谁占用").clicked() {
+        actions.push(Action::Who(paths()));
         ui.close();
     }
     let has_root = ids

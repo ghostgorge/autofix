@@ -157,6 +157,13 @@ pub fn pick_folder(start: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+pub fn pick_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return rfd::FileDialog::new().set_title("选择文件").pick_file();
+    #[cfg(not(windows))]
+    None
+}
+
 /// 移动文件，目标已存在时返回 `AlreadyExists` 而不是覆盖。
 pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     imp::move_no_replace(from, to)
@@ -197,12 +204,12 @@ pub fn pick_save(name: &str) -> Option<PathBuf> {
 }
 
 pub use imp::{
-    DirGuard, can_elevate, drives, empty_recycle_bin, environment, icon, in_use, is_elevated,
-    open_volume, prepare_process, processes, recycle_bin, restart_elevated, running_in,
-    set_context_menu, set_folder_icon, update_pending,
+    DirGuard, about, can_elevate, drives, empty_recycle_bin, environment, icon, in_use,
+    is_elevated, open_volume, prepare_process, processes, recycle_bin, restart_elevated,
+    running_in, set_context_menu, set_folder_icon, update_pending,
 };
 #[cfg(windows)]
-pub use imp::{uninstall_command, wide, wide_path};
+pub use imp::{program_of, uninstall_command, wide, wide_path};
 
 /// 解析掉路径里的联接点和短文件名，得到真实位置。网络位置返回 `None`。
 pub fn real_path(path: &Path) -> Option<PathBuf> {
@@ -297,6 +304,13 @@ pub fn open_url(url: &str) -> Result<(), String> {
     open(Path::new(url))
 }
 
+/// 程序文件自带的说明。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub description: String,
+    pub company: String,
+}
+
 /// 一个正在运行的进程。
 #[derive(Clone, Debug)]
 pub struct Process {
@@ -337,8 +351,9 @@ mod imp {
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
         FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
-        GetLogicalDrives, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileAttributesW,
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, GetVolumeInformationW,
+        INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        SetFileAttributesW, VerQueryValueW,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -529,23 +544,26 @@ mod imp {
         out
     }
 
+    /// 一个进程的程序文件。
+    pub fn program_of(id: u32) -> Option<PathBuf> {
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            if h.is_null() {
+                return None;
+            }
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            ok
+        };
+        (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
     /// 从这个文件夹里启动、还在运行的一个程序。
     pub fn running_in(dir: &Path) -> Option<String> {
-        processes().into_iter().find_map(|p| {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.id);
-                if h.is_null() {
-                    return None;
-                }
-                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-                CloseHandle(h);
-                ok
-            };
-            let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-            (ok != 0 && is_within(&path, dir)).then_some(p.name)
-        })
+        let inside = |p: &Process| program_of(p.id).is_some_and(|f| is_within(&f, dir));
+        processes().into_iter().find(inside).map(|p| p.name)
     }
 
     /// 取出图标，返回预乘透明度的 RGBA，边长是 `size` 像素。
@@ -652,6 +670,46 @@ mod imp {
         .any(|k| LOCAL_MACHINE.open(k).is_ok())
     }
 
+    /// 读取程序文件自带的说明和公司名称。
+    pub fn about(program: &Path) -> Option<About> {
+        let file = wide_path(program).ok()?;
+        unsafe {
+            let size = GetFileVersionInfoSizeW(file.as_ptr(), null_mut());
+            let mut data = vec![0u8; size as usize];
+            if size == 0
+                || GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0
+            {
+                return None;
+            }
+            // 返回的指针指向 data 内部，长度的单位由内容决定。
+            let query = |path: &str| {
+                let (mut p, mut len) = (null_mut(), 0u32);
+                let ok =
+                    VerQueryValueW(data.as_ptr().cast(), wide(path).as_ptr(), &mut p, &mut len);
+                (ok != 0 && !p.is_null() && len > 0).then_some((p.cast::<u16>(), len as usize))
+            };
+            let mut languages = Vec::new();
+            if let Some((p, bytes)) = query(r"\VarFileInfo\Translation") {
+                let list = std::slice::from_raw_parts(p, bytes / 2);
+                languages.extend(list.chunks_exact(2).map(|c| (c[0], c[1])));
+            }
+            languages.extend([(0x0804, 1200), (0x0409, 1200), (0x0409, 1252)]);
+            let text = |field: &str| {
+                languages.iter().find_map(|(language, page)| {
+                    let at = format!(r"\StringFileInfo\{language:04x}{page:04x}\{field}");
+                    let (p, len) = query(&at)?;
+                    let s = from_wide(std::slice::from_raw_parts(p, len));
+                    let s = s.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+            };
+            Some(About {
+                description: text("FileDescription").unwrap_or_default(),
+                company: text("CompanyName").unwrap_or_default(),
+            })
+        }
+    }
+
     /// 文件被其他程序打开着。
     pub fn in_use(path: &Path) -> bool {
         fs::OpenOptions::new()
@@ -680,7 +738,7 @@ mod imp {
         }
     }
 
-    const MENU: [(&str, &str, &str, &str); 3] = [
+    const MENU: [(&str, &str, &str, &str); 5] = [
         (
             r"Directory\shell",
             "autofix.organize",
@@ -692,6 +750,18 @@ mod imp {
             "autofix.space",
             "用 autofix 查看空间占用",
             "--space",
+        ),
+        (
+            r"Directory\shell",
+            "autofix.who",
+            "用 autofix 查看被谁占用",
+            "--who",
+        ),
+        (
+            r"*\shell",
+            "autofix.who",
+            "用 autofix 查看被谁占用",
+            "--who",
         ),
         (
             r"Drive\shell",
@@ -1076,6 +1146,10 @@ mod imp {
     }
 
     pub fn icon(_source: &str, _size: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn about(_program: &Path) -> Option<About> {
         None
     }
 

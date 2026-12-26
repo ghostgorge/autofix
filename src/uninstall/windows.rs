@@ -1,7 +1,7 @@
 //! 卸载功能用到的 Windows 接口。
 
 use super::run::Running;
-use super::system::{Hive, Key, RawValue, Scheduled, System};
+use super::system::{Hive, Key, RawValue, START_AUTO, Scheduled, System};
 use crate::platform::{self, wide, wide_path};
 use crate::software::{Origin, Registered};
 use std::fs;
@@ -23,8 +23,10 @@ use windows_sys::Win32::Security::{
     TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, DeleteService, OpenSCManagerW, OpenServiceW,
-    SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, DeleteService,
+    OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
+    SERVICE_NO_CHANGE, SERVICE_STATUS, SERVICE_STOP,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithTokenW, GetProcessId, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
@@ -103,12 +105,9 @@ impl System for Windows {
                         stack.push(path);
                     }
                 } else if let Ok(xml) = fs::read(&path)
-                    && let Some(command) = task_command(&xml)
+                    && let Some(task) = Scheduled::parse(format!(r"\{}", name.display()), &xml)
                 {
-                    out.push(Scheduled {
-                        name: format!(r"\{}", name.display()),
-                        command,
-                    });
+                    out.push(task);
                 }
             }
         }
@@ -178,15 +177,83 @@ impl System for Windows {
     }
 
     fn delete_task(&self, name: &str) -> io::Result<()> {
-        let out = Command::new(system32("schtasks.exe")?)
-            .args(["/Delete", "/F", "/TN", name])
-            .creation_flags(NO_WINDOW)
-            .output()?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::PermissionDenied.into())
+        schtasks(&["/Delete", "/F", "/TN", name])
+    }
+
+    fn set_value(&self, key: &Key, value: &RawValue) -> io::Result<()> {
+        let k = root(key.hive).create(&key.path).map_err(plain)?;
+        k.set_bytes(&value.name, value.kind.into(), &value.data)
+            .map_err(plain)
+    }
+
+    fn enable_task(&self, name: &str, on: bool) -> io::Result<()> {
+        schtasks(&[
+            "/Change",
+            "/TN",
+            name,
+            if on { "/ENABLE" } else { "/DISABLE" },
+        ])
+    }
+
+    fn set_service_start(&self, name: &str, start: u32, delayed: bool) -> io::Result<()> {
+        let same = SERVICE_NO_CHANGE;
+        let check = |ok: i32| match ok {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        unsafe {
+            let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+            check(!manager.is_null() as i32)?;
+            let manager = Service(manager);
+            let service = OpenServiceW(manager.0, wide(name).as_ptr(), SERVICE_CHANGE_CONFIG);
+            check(!service.is_null() as i32)?;
+            let service = Service(service);
+            check(ChangeServiceConfigW(
+                service.0,
+                same,
+                start,
+                same,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            ))?;
+            if start == START_AUTO {
+                let info = SERVICE_DELAYED_AUTO_START_INFO {
+                    fDelayedAutostart: delayed as i32,
+                };
+                let kind = SERVICE_CONFIG_DELAYED_AUTO_START_INFO;
+                check(ChangeServiceConfig2W(
+                    service.0,
+                    kind,
+                    (&raw const info).cast(),
+                ))?;
+            }
         }
+        Ok(())
+    }
+}
+
+struct Service(SC_HANDLE);
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+pub(crate) fn schtasks(args: &[&str]) -> io::Result<()> {
+    let out = Command::new(system32("schtasks.exe")?)
+        .args(args)
+        .creation_flags(NO_WINDOW)
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
     }
 }
 
@@ -197,21 +264,6 @@ fn system32(name: &str) -> io::Result<PathBuf> {
 
 fn tasks_dir() -> Option<PathBuf> {
     system32("Tasks").ok()
-}
-
-/// 计划任务定义里要运行的程序。
-fn task_command(xml: &[u8]) -> Option<String> {
-    let text = match xml.strip_prefix(&[0xFF, 0xFE]) {
-        Some(rest) => {
-            let units = rest.chunks_exact(2);
-            let units = units.map(|c| u16::from_le_bytes([c[0], c[1]]));
-            String::from_utf16_lossy(&units.collect::<Vec<_>>())
-        }
-        None => String::from_utf8_lossy(xml).into_owned(),
-    };
-    let command = text.split_once("<Command>")?.1.split_once("</Command>")?.0;
-    let command = command.trim().replace("&quot;", "\"").replace("&amp;", "&");
-    Some(command)
 }
 
 /// 运行卸载程序。`trusted` 为假时，它的命令可能被别的程序改过，不能带着管理员权限运行。
@@ -416,16 +468,6 @@ pub(super) fn remove_store_app(package: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_task_commands() {
-        let xml = r#"<Task><Exec><Command>"C:\A &amp; B\x.exe"</Command></Exec></Task>"#;
-        assert_eq!(task_command(xml.as_bytes()).unwrap(), r#""C:\A & B\x.exe""#);
-        let mut wide = vec![0xFF, 0xFE];
-        wide.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
-        assert_eq!(task_command(&wide).unwrap(), r#""C:\A & B\x.exe""#);
-        assert_eq!(task_command(b"<Task/>"), None);
-    }
 
     /// 在真实的注册表里写入、备份、删除，再用系统自带的工具还原，前后必须一字不差。
     #[test]

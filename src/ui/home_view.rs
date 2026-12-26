@@ -28,7 +28,14 @@ impl HomeView {
         self.last = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView) {
+    /// `startup` 是开机启动项的数量，和其中可以停用的数量。
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        env: &mut Env<'_>,
+        clean: &mut CleanView,
+        startup: Option<(usize, usize)>,
+    ) {
         ScrollArea::vertical()
             .id_salt("home")
             .auto_shrink(false)
@@ -39,13 +46,19 @@ impl HomeView {
                     ui.add_space(side.max(0.0));
                     ui.vertical(|ui| {
                         ui.set_width(width);
-                        self.body(ui, env, clean);
+                        self.body(ui, env, clean, startup);
                     });
                 });
             });
     }
 
-    fn body(&mut self, ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView) {
+    fn body(
+        &mut self,
+        ui: &mut Ui,
+        env: &mut Env<'_>,
+        clean: &mut CleanView,
+        startup: Option<(usize, usize)>,
+    ) {
         ui.add_space(8.0);
         let edit = TextEdit::singleline(&mut self.text)
             .hint_text("搜索电脑里的所有文件")
@@ -62,7 +75,7 @@ impl HomeView {
         drives(ui, env);
         ui.add_space(12.0);
         if clean.overview.is_some() {
-            cards(ui, env, clean);
+            cards(ui, env, clean, startup);
         }
     }
 
@@ -188,7 +201,7 @@ fn drives(ui: &mut Ui, env: &mut Env<'_>) {
     }
 }
 
-fn cards(ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView) {
+fn cards(ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView, startup: Option<(usize, usize)>) {
     let Some(o) = clean.overview.clone() else {
         return;
     };
@@ -275,6 +288,31 @@ fn cards(ui: &mut Ui, env: &mut Env<'_>, clean: &mut CleanView) {
             Action::Review(&["chat-cache", "chat-media"]),
         ));
     }
+    list.push((
+        Card {
+            title: "开机启动".into(),
+            main: match startup {
+                None => "正在检查".into(),
+                Some((0, _)) => "没有软件随开机启动".into(),
+                Some((n, 0)) => format!("{n} 项，都建议保留"),
+                Some((n, spare)) => format!("{n} 项，其中 {spare} 项可以停用"),
+            },
+            note: "少几个开机就启动的软件，开机更快，也省内存。随时可以恢复。".into(),
+            button: "查看",
+            primary: false,
+        },
+        Action::Startup,
+    ));
+    list.push((
+        Card {
+            title: "文件删不掉？".into(),
+            main: "查出是谁在占用".into(),
+            note: "提示“文件正在使用”时，看看是哪个软件打开着它，直接关掉。".into(),
+            button: "查找",
+            primary: false,
+        },
+        Action::Who(Vec::new()),
+    ));
     list.push((
         Card {
             title: "软件".into(),

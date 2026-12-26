@@ -885,10 +885,12 @@ pub(super) mod tests {
             Scheduled {
                 name: r"\Foo".into(),
                 command: exe.to_string(),
+                ..Default::default()
             },
             Scheduled {
                 name: r"\Bar".into(),
                 command: "/x.exe".into(),
+                ..Default::default()
             },
         ];
         let got = pc.scan(&app);

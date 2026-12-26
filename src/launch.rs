@@ -12,6 +12,9 @@ pub enum Task {
     Organize(PathBuf),
     Space(PathBuf),
     Software,
+    Startup,
+    /// 查看被谁占用。
+    Who(PathBuf),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -32,6 +35,8 @@ impl Launch {
                 "--organize" => out.task = args.next().and_then(folder).map(Task::Organize),
                 "--space" => out.task = args.next().and_then(folder).map(Task::Space),
                 "--software" => out.task = Some(Task::Software),
+                "--startup" => out.task = Some(Task::Startup),
+                "--who" => out.task = args.next().and_then(folder).map(Task::Who),
                 _ => {}
             }
         }
@@ -48,6 +53,10 @@ impl Launch {
                 out.extend(["--space".into(), p.to_string_lossy().into_owned()]);
             }
             Some(Task::Software) => out.push("--software".into()),
+            Some(Task::Startup) => out.push("--startup".into()),
+            Some(Task::Who(p)) => {
+                out.extend(["--who".into(), p.to_string_lossy().into_owned()]);
+            }
             None => {}
         }
         if self.elevated {

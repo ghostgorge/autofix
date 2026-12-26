@@ -60,6 +60,15 @@ mod other {
         fn delete_task(&self, _: &str) -> io::Result<()> {
             no()
         }
+        fn set_value(&self, _: &Key, _: &RawValue) -> io::Result<()> {
+            no()
+        }
+        fn enable_task(&self, _: &str, _: bool) -> io::Result<()> {
+            no()
+        }
+        fn set_service_start(&self, _: &str, _: u32, _: bool) -> io::Result<()> {
+            no()
+        }
     }
 
     pub fn open_regedit(_: &Key) -> Result<(), String> {

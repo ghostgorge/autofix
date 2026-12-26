@@ -52,17 +52,16 @@ pub struct Icons {
 
 impl Icons {
     /// 返回在后台线程里执行的加载过程。
-    pub fn loader(&self, ctx: egui::Context) -> impl FnOnce(&[Item]) + Send + 'static {
+    pub fn loader(&self, ctx: egui::Context) -> impl FnOnce(Vec<String>) + Send + 'static {
         let slot = self.loaded.clone();
-        move |items| {
-            let sources = items.iter().filter_map(|i| i.app.as_ref()?.icon.as_ref());
-            for (n, source) in sources.enumerate() {
-                if slot.lock().contains_key(source) {
+        move |sources| {
+            for (n, source) in sources.into_iter().enumerate() {
+                if slot.lock().contains_key(&source) {
                     continue;
                 }
-                if let Some(pixels) = platform::icon(source, ICON) {
+                if let Some(pixels) = platform::icon(&source, ICON) {
                     let image = ColorImage::from_rgba_premultiplied([ICON, ICON], &pixels);
-                    slot.lock().insert(source.clone(), image);
+                    slot.lock().insert(source, image);
                 }
                 if n % 20 == 0 {
                     ctx.request_repaint();
@@ -72,7 +71,7 @@ impl Icons {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, name: &str, source: Option<&String>) {
+    pub fn show(&mut self, ui: &mut Ui, name: &str, source: Option<&String>) {
         let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
         if let Some(source) = source {
             if !self.textures.contains_key(source)
@@ -846,7 +845,7 @@ impl UninstallView {
     }
 }
 
-fn search_url(name: &str) -> String {
+pub fn search_url(name: &str) -> String {
     let mut q = String::new();
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() {
