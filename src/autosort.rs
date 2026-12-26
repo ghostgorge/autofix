@@ -187,14 +187,15 @@ pub fn history_dir() -> PathBuf {
 
 /// 执行一次并记下结果。`at_once` 表示用户点了“立即归类”，不再等待。
 pub fn run(c: &Config, at_once: bool) -> Result<usize> {
-    let mut state = State::load();
-    state.skip.retain(|p| p.exists());
     let wait = Duration::from_secs(if at_once {
         0
     } else {
         c.auto.minutes as u64 * 60
     });
-    let result = sort(c, wait, &state.skip, &history_dir(), now());
+    let result = sort(c, wait, &State::load().skip, &history_dir(), now());
+    // 归类可能花了一段时间，期间界面也会改写，所以重新读取。
+    let mut state = State::load();
+    state.skip.retain(|p| p.exists());
     state.last_run = now();
     state.error = None;
     let count = match &result {
