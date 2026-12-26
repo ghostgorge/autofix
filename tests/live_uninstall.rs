@@ -262,9 +262,10 @@ fn a_fake_program_is_removed_completely_and_can_be_restored() {
 }
 
 /// 当前用户的登记谁都能改写。以管理员身份运行时，它的卸载命令要换成桌面的身份去运行。
+/// 构建机器的桌面本身就是管理员，所以这里只能核对命令确实运行了，看不出权限变低。
 #[test]
 #[ignore = "会创建并删除一个假的软件"]
-fn user_entries_run_without_our_privileges() {
+fn user_entries_run_as_the_desktop() {
     let name = "Autofix Live User Sample";
     let un = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{name}");
     let k = windows_registry::CURRENT_USER.create(&un).unwrap();

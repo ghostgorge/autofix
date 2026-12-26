@@ -259,6 +259,7 @@ struct Measure {
     precious: u64,
 }
 
+/// `path` 从所在的软件文件夹算起。
 fn is_precious(path: &Path, size: u64) -> bool {
     /// 装着这些名字的文件夹里通常是用户的数据。
     const DATA: &[&str] = &[
@@ -303,9 +304,11 @@ fn day(time: std::io::Result<std::time::SystemTime>) -> Option<NaiveDate> {
     Some(time.date_naive())
 }
 
-/// `since` 是安装日期。软件自带的文档在安装时就有，不算用户的。
-fn measure(dir: &Path, since: Option<NaiveDate>) -> Measure {
-    let since = since.or_else(|| day(fs::metadata(dir).and_then(|m| m.created())));
+/// 软件自带的文档在安装时就有，不算用户的。自动更新常常会改写登记的安装日期，
+/// 所以和文件夹的创建日期比较，以更早的为准。
+fn measure(dir: &Path, installed: Option<NaiveDate>) -> Measure {
+    let created = day(fs::metadata(dir).and_then(|m| m.created()));
+    let since = [installed, created].into_iter().flatten().min();
     let mut out = Measure::default();
     let mut stack = vec![dir.to_owned()];
     while let Some(d) = stack.pop() {
@@ -317,8 +320,10 @@ fn measure(dir: &Path, since: Option<NaiveDate>) -> Measure {
                 out.size += m.len();
                 out.files += 1;
                 let newer = |t| day(t).is_some_and(|t| since.is_none_or(|s| t > s));
-                if (newer(m.modified()) || newer(m.created())) && is_precious(&e.path(), m.len()) {
-                    out.precious += 1;
+                if newer(m.modified()) || newer(m.created()) {
+                    let path = e.path();
+                    let inside = path.strip_prefix(dir).unwrap_or(&path);
+                    out.precious += u64::from(is_precious(inside, m.len()));
                 }
             }
         }
@@ -594,7 +599,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 登记的位置是“Foo\\bin”时，整个 Foo 才是它的文件夹。“Foo\\17”这样的版本号不往上找，
+/// 登记的位置是“Foo\bin”时，整个 Foo 才是它的文件夹。“Foo\17”这样的版本号不往上找，
 /// 旁边可能是另一个版本，或者用户的数据。
 fn whole_folder(location: PathBuf, known: &[String]) -> PathBuf {
     let own = names::folder_core(&location);
@@ -633,7 +638,7 @@ fn leftovers(app: &Registered, env: &Environment, sys: &dyn System) -> Vec<Lefto
         let alike = |n: &String| own.len() > 3 && (n.contains(&own) || own.contains(n.as_str()));
         app.origin == Origin::Folder
             || known.contains(&own)
-            // “Foo\\17”
+            // “Foo\17”
             || names::is_version(&own) && known.contains(&above)
             || own != maker
                 && !names::is_generic(&own)
@@ -995,6 +1000,24 @@ pub(super) mod tests {
         assert!(!sure("saves/slot1.bin", old) && !sure("x.sqlite", old));
         // 和软件同一天出现的，是它自带的。
         assert!(sure("手册.pdf", None) && sure("data/pack.bin", None));
+    }
+
+    #[test]
+    fn updates_do_not_hide_user_data() {
+        let mut pc = Pc::new();
+        let mut app = pc.app("Foo App", "", "Program Files/Foo App");
+        pc.file("Program Files/Foo App/x.exe");
+        let doc = pc.file("Program Files/Foo App/我的合同.docx");
+        // 文件夹是今天创建的，文档在三天后修改，之后软件更新又改写了登记的安装日期。
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3 * 86_400);
+        let doc = fs::File::options().write(true).open(doc).unwrap();
+        doc.set_modified(later).unwrap();
+        app.installed = Some("2999-01-01".parse().unwrap());
+        let got = pc.scan(&app);
+        assert!(
+            got.contains(&"  文件夹 Program Files/Foo App".to_owned()),
+            "{got:?}"
+        );
     }
 
     #[test]

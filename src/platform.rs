@@ -1125,6 +1125,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn trash_errors_are_readable() {
@@ -1143,7 +1144,6 @@ mod tests {
             "没能移到回收站，仍在原处（错误代码 0x800401E5）"
         );
     }
-    use std::fs;
 
     #[test]
     fn expands_variables() {
