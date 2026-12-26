@@ -39,15 +39,19 @@ fn time(secs: u64) -> String {
 }
 
 impl AutoView {
-    /// 返回 true 表示有文件被移动。
+    /// 返回 true 表示有文件被移动，整理记录要重新读取。
     pub fn show(&mut self, ui: &mut Ui, env: &mut Env<'_>) -> bool {
-        let moved = self.collect(env);
-        let Some(source) = env.config.auto.source() else {
+        let mut moved = self.collect(env);
+        if env.config.auto.source().is_none() {
             return moved;
-        };
+        }
         let stale = |(at, _): &(Instant, State)| at.elapsed() > Duration::from_secs(5);
         if self.state.as_ref().is_none_or(stale) {
-            self.state = Some((Instant::now(), State::load()));
+            let new = State::load();
+            // 后台刚归类过，整理记录也要刷新。
+            let old = self.state.as_ref().map(|s| s.1.last_sorted);
+            moved |= old.is_some_and(|t| t != new.last_sorted);
+            self.state = Some((Instant::now(), new));
         }
         let before = env.config.auto.clone();
         let fill = ui.visuals().extreme_bg_color;
@@ -57,10 +61,14 @@ impl AutoView {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.header(ui, env);
-                let name = source.file_name().unwrap_or(source.as_os_str());
+                let name = match &env.config.auto.folder {
+                    Some(f) => f.file_name().unwrap_or(f.as_os_str()).to_string_lossy(),
+                    None => "下载".into(),
+                }
+                .into_owned();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.weak(format!("“{}”里的新文件，下载完过", name.to_string_lossy()));
+                    ui.weak(format!("“{name}”里的新文件，下载完过"));
                     let auto = &mut env.config.auto;
                     let label = WAITS.iter().find(|w| w.0 == auto.minutes);
                     let label =

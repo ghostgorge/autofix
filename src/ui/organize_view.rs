@@ -287,16 +287,16 @@ impl OrganizeView {
         let before = env.config.clone();
         let busy = self.task.is_some();
         let mut start = false;
-        egui::Panel::bottom("organize-start")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
-            .show(ui, |ui| {
-                if self.renaming() == Some(Method::Rename) {
-                    return;
-                }
-                let width = ui.available_width();
-                start = theme::primary(ui, !busy, "预览整理结果", width).clicked();
-                ui.vertical_centered(|ui| ui.weak("预览不会改动任何文件"));
-            });
+        // 批量改名时右边随时显示结果，不用另外点预览。
+        if self.renaming() != Some(Method::Rename) {
+            egui::Panel::bottom("organize-start")
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
+                .show(ui, |ui| {
+                    let width = ui.available_width();
+                    start = theme::primary(ui, !busy, "预览整理结果", width).clicked();
+                    ui.vertical_centered(|ui| ui.weak("预览不会改动任何文件"));
+                });
+        }
         ScrollArea::vertical()
             .id_salt("options")
             .auto_shrink(false)
@@ -414,7 +414,11 @@ impl OrganizeView {
                     self.folder = p.to_string_lossy().into_owned();
                 }
             });
-            ui.checkbox(&mut self.recurse, "连同子文件夹里的文件一起整理")
+            let what = match self.renaming() {
+                Some(_) => "连同子文件夹里的文件一起改名",
+                None => "连同子文件夹里的文件一起整理",
+            };
+            ui.checkbox(&mut self.recurse, what)
                 .on_hover_text("软件和代码项目的文件夹不会被拆开");
         }
         if before
@@ -706,8 +710,11 @@ impl OrganizeView {
                     });
             }
             ui.add_space(12.0);
-            if renaming && ui.button("继续改名").clicked() {
-                self.result = None;
+            if renaming {
+                if ui.button("继续改名").clicked() {
+                    self.result = None;
+                }
+                ui.add_space(12.0);
             }
         }
         if self.renaming().is_none() && self.auto_sort.show(ui, env) {
@@ -806,9 +813,7 @@ impl OrganizeView {
             .sessions
             .get_or_insert_with(|| organize::sessions(&history_dir()));
         if list.is_empty() {
-            if self.result.is_none() && self.method == Method::Rename {
-                RenameView::nothing(ui);
-            } else if self.result.is_none() {
+            if self.result.is_none() && self.renaming() != Some(Method::Rename) {
                 empty_state(
                     ui,
                     "选好来源，点“预览整理结果”",

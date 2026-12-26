@@ -225,7 +225,9 @@ fn finds_and_closes_whoever_holds_a_file() {
 #[test]
 #[ignore = "会登记计划任务并改写 autofix 的设置"]
 fn new_downloads_are_sorted_in_the_background() {
-    let t = tempfile::tempdir().unwrap();
+    // 系统临时文件夹受保护，不会整理。
+    let home = std::env::var("USERPROFILE").unwrap();
+    let t = tempfile::tempdir_in(home).unwrap();
     let dir = t.path().canonicalize().unwrap();
     let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\")).join("下载 & 测试");
     fs::create_dir_all(&dir).unwrap();

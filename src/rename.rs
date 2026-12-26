@@ -396,9 +396,7 @@ pub fn preview(items: &Items, chosen: &HashMap<PathBuf, bool>, o: &Options) -> R
         let bad = problem(&name, &i.name);
         let tip = match bad {
             Some(why) => Some(why.to_owned()),
-            None if is_referenced(i) => {
-                Some("程序和代码靠文件名互相引用，改名后可能无法运行".to_owned())
-            }
+            None if is_referenced(i) => Some("改名后程序可能无法运行".to_owned()),
             None if !i.is_dir && split_name(&name).1 != split_name(&i.name).1 => {
                 Some("扩展名变了，可能不能双击打开".to_owned())
             }
@@ -667,7 +665,7 @@ mod tests {
             ("第10集.mp4", "src 07.mp4"),
             ("b.mp4", "sub 05.mp4"),
         ]);
-        let exe = " ✗程序和代码靠文件名互相引用，改名后可能无法运行";
+        let exe = " ✗改名后程序可能无法运行";
         all.insert("x.exe".into(), format!("src 05.exe{exe}"));
         assert_eq!(change(&t, &o), all);
         // 没有勾选的不占编号，手动勾选的程序也可以改。

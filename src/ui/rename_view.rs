@@ -3,7 +3,7 @@
 use super::organize_view::Preview;
 use super::search_view::chip;
 use super::task::Task;
-use super::{Env, empty_state, format, theme};
+use super::{Env, format, theme};
 use crate::organize::Plan;
 use crate::rename::{self, Case, Items, Options, Source, VARIABLES};
 use eframe::egui::{self, DragValue, Frame, Grid, Margin, RichText, Spinner, TextEdit, Ui, vec2};
@@ -248,7 +248,7 @@ impl RenameView {
                 let off = pv.plan.moves.len() - on;
                 ui.label(theme::title("改名后的样子", 15.0));
                 let mut notes = Vec::new();
-                for (n, text) in [(pv.plan.in_place, "名字不变"), (off, "不会改，原因见右边")]
+                for (n, text) in [(pv.plan.in_place, "名字不变"), (off, "没有勾选，不会改")]
                 {
                     if n > 0 {
                         notes.push(format!("{} 个{text}", format::count(n)));
@@ -287,9 +287,5 @@ impl RenameView {
                 self.preview.take().and_then(Result::ok).map(|p| p.plan)
             }
         }
-    }
-
-    pub fn nothing(ui: &mut Ui) {
-        empty_state(ui, "在左边填写要怎么改", "改名之后可以随时撤销");
     }
 }

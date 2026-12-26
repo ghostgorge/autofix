@@ -198,7 +198,7 @@ impl LocksView {
         };
         if report.gone {
             ui.label("它已经不在了，可能刚被移动或删除。");
-        } else if report.unsupported {
+        } else if report.holders.is_empty() && report.unsupported {
             ui.label("这个位置不支持查询，例如网络位置和部分移动设备。");
         } else if report.holders.is_empty() {
             ui.label(RichText::new("现在没有程序占用它").size(16.0));
@@ -212,6 +212,9 @@ impl LocksView {
                     ui.separator();
                 }
             });
+            if report.unsupported {
+                ui.weak("这个磁盘只能查出从里面运行的程序，可能还有别的程序打开着它。");
+            }
         }
         if report.partial {
             ui.weak("里面的文件太多，只检查了一部分。可以选更里面的文件夹再查一次。");
@@ -231,7 +234,7 @@ impl LocksView {
             let first = h.files.first().map(|p| p.to_string_lossy());
             let more = match h.files.len() {
                 0 | 1 => String::new(),
-                n => format!("等 {n} 项　"),
+                n => format!("{n} 项，例如 "),
             };
             let first = first.unwrap_or_default();
             ui.add(Label::new(RichText::new(format!("打开着　{more}{first}")).weak()).truncate())
